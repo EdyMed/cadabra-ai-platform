@@ -14,4 +14,4 @@ Los mismos que muestra la página Desarrolladores de la landing (agente.appcadab
 Firma: `X-Cadabra-Firma = sha256=HMAC_SHA256(secreto, "<X-Cadabra-Timestamp>.<cuerpo crudo>")`.
 El cuerpo se envía como JSON compacto, por eso en n8n `JSON.stringify($json.body)` reproduce los bytes firmados.
 
-Estado de las pruebas: ⏳ pendiente (requiere migración 0004 aplicada + despliegue + línea de prueba en `webhook`).
+Estado de las pruebas (03-12-2026, contra la API real, empresa 4): ✅ curl (ping + regla 24 h), ✅ n8n (importado tal cual: firma OK, respondió un mensaje real), ✅ Python y ✅ Node (firma válida/alterada/vieja + respuesta por la API con llave test). ⏸️ PHP sin probar (no había PHP en la PC). Plantilla por API sin probar en vivo.
