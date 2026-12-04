@@ -13,3 +13,14 @@ broker = ListQueueBroker(
     socket_keepalive=True,
     health_check_interval=30,
 ).with_middlewares(SimpleRetryMiddleware(default_retry_count=3))
+
+# Cola aparte para entregar eventos a los sistemas de los developers (motor 'webhook'): si el servidor de un
+# developer se cuelga, las respuestas de los agentes de Cadabra no esperan detrás.
+# Comando: taskiq worker cadabra.workers.broker:broker_webhooks cadabra.workers.tareas_webhooks
+broker_webhooks = ListQueueBroker(
+    url=get_settings().redis_url.get_secret_value(),
+    queue_name="plat:cola:webhooks",
+    socket_timeout=None,
+    socket_keepalive=True,
+    health_check_interval=30,
+)

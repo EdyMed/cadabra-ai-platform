@@ -6,7 +6,11 @@ Por cada mensaje entrante decide si la plataforma lo atiende:
   - ¿la línea está en el motor nuevo? (o estamos en modo ensayo)
   - ¿el bot está encendido para este contacto? (bot_activo del CRM y pausa de coexistencia)
   - ¿el contacto no pasó el tope diario de mensajes? (conversations/tope.py)
-Si todo da sí, lo deja en el buzón y agenda el turno. Audios, fotos y documentos se convierten antes en texto
+Si todo da sí, lo deja en el buzón y agenda el turno.
+
+Líneas con motor 'webhook' (developers): antes que todo, sus mensajes, estados y ecos se convierten en eventos
+simples y se encolan hacia el sistema del developer (developers/). El agente nunca los procesa. El resto del
+flujo de abajo no cambia para las líneas 'codigo' y 'n8n'. Audios, fotos y documentos se convierten antes en texto
 (conversations/multimedia.py); cualquier otro tipo (sticker, ubicación, video…) recibe un aviso fijo, como en n8n.
 """
 import logging
@@ -21,6 +25,8 @@ from cadabra.conversations import multimedia, tope
 from cadabra.conversations.buzon import Buzon, clave_conversacion
 from cadabra.core.config import Settings
 from cadabra.db.session import sesion_sin_tenant, sesion_tenant
+from cadabra.developers.eventos import eventos_para_developer
+from cadabra.developers.mensajes import registrar_media
 from cadabra.integrations.n8n import ClienteN8n
 from cadabra.messaging.whatsapp_api import ClienteWhatsApp
 
@@ -38,6 +44,10 @@ class Dependencias:
     n8n: ClienteN8n
     agendar_turno: Callable[[int, str, str], Awaitable[None]]   # (tenant_id, conversación, message_id)
     leer_medio: Callable[[str, multimedia.Medio], Awaitable[str]]   # (media_id, medio) → texto para el agente
+    # Líneas 'webhook': (tenant_id, phone_number_id, evento simple) → encola la entrega al sistema del developer.
+    entregar_a_developer: Callable[[int, str, dict[str, Any]], Awaitable[None]] | None = None
+    # (tenant_id, phone_number_id, evento simple) → historial por línea (mensajes, ecos y estados de entrega).
+    registrar_developer: Callable[[int, str, dict[str, Any]], Awaitable[None]] | None = None
 
 
 @dataclass(frozen=True)
@@ -102,18 +112,45 @@ SQL_CONTROL = text("""
 """)
 
 
+async def lineas_webhook(evento: dict[str, Any], dep: Dependencias) -> set[str]:
+    """Entrega al sistema del developer lo que traiga el evento para líneas 'webhook'. Devuelve esos números."""
+    pares = eventos_para_developer(evento)
+    if not pares:
+        return set()
+    lineas = {}
+    for pnid in {p for p, _ in pares}:
+        async with sesion_sin_tenant() as sesion:
+            lineas[pnid] = (await sesion.execute(SQL_LINEA, {"pnid": pnid})).first()
+    webhook = {pnid for pnid, linea in lineas.items() if linea is not None and linea.motor == "webhook"}
+    for pnid, ev in pares:
+        if pnid not in webhook:
+            continue
+        tenant = lineas[pnid].tenant_id
+        if ev["evento"] == "mensaje.recibido":
+            await registrar_media(dep.redis, tenant, ev["mensaje"]["media_id"])
+        if dep.registrar_developer:
+            await dep.registrar_developer(tenant, pnid, ev)
+        if dep.entregar_a_developer:
+            await dep.entregar_a_developer(tenant, pnid, ev)
+    return webhook
+
+
 async def procesar_evento(evento: dict[str, Any], dep: Dependencias) -> None:
+    de_developers = await lineas_webhook(evento, dep)
+
     if es_de_coexistencia(evento):
         await dep.n8n.reenviar_coexistencia(evento)   # en ensayo, ClienteN8n solo lo registra
         return
 
     for m in leer_mensajes(evento):
+        if m.phone_number_id in de_developers:
+            continue  # la responde el sistema del developer
         async with sesion_sin_tenant() as sesion:
             linea = (await sesion.execute(SQL_LINEA, {"pnid": m.phone_number_id})).first()
         if linea is None:
             log.info("número sin empresa en la plataforma", extra={"datos": {"pnid": m.phone_number_id}})
             continue
-        if linea.motor != "codigo" and not dep.settings.modo_ensayo:
+        if linea.motor == "webhook" or (linea.motor != "codigo" and not dep.settings.modo_ensayo):
             continue  # esta línea la atiende n8n
 
         if m.tipo not in ("text", "interactive") and m.tipo not in multimedia.TIPOS:

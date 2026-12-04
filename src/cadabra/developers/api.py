@@ -1,0 +1,306 @@
+"""API pública para developers ("Tu WhatsApp, conectado a tu propio sistema").
+
+Con API key (Authorization: Bearer cbr_live_… / cbr_test_…):
+  GET  /v1/ping                                   ¿funciona mi llave? → empresa y líneas
+  POST /v1/messages                               enviar texto, plantilla, imagen, documento o botones
+  GET  /v1/media/{media_id}                       descargar un archivo recibido en una línea de la empresa
+  PUT  /v1/lineas/{pnid}/webhook                  a qué URL se entregan los eventos de la línea (+ secreto)
+  POST /v1/lineas/{pnid}/webhook/rotar-secreto    nuevo secreto de firma (el anterior deja de valer)
+  POST /v1/lineas/{pnid}/webhook/prueba           manda un evento de prueba firmado, sin reintentos
+  GET  /v1/webhook/entregas                       log de las últimas entregas
+
+Solo Cadabra (X-Cadabra-Admin):
+  POST /v1/admin/api-keys                         crea una llave para una empresa (se muestra una sola vez)
+
+Toda consulta corre con el tenant de la llave (RLS); además cada SQL filtra por tenant explícitamente.
+"""
+import logging
+from typing import Annotated, Any, Literal
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from pydantic import BaseModel, Field
+
+from cadabra.administration.lineas import autorizar
+from cadabra.core.config import Settings, get_settings
+from cadabra.developers import entregas
+from cadabra.developers.eventos import evento_de_prueba
+from cadabra.developers.firma import secreto_destino
+from cadabra.developers.llaves import Llave, RepoLlaves, generar, get_repo_llaves, requiere
+from cadabra.developers.mensajes import (
+    Mensaje,
+    RepoMensajes,
+    cuerpo_meta,
+    dentro_de_ventana,
+    get_repo_mensajes,
+    media_de,
+    texto_para_historial,
+)
+from cadabra.messaging import media
+from cadabra.messaging.whatsapp_api import ClienteWhatsApp
+
+log = logging.getLogger(__name__)
+router = APIRouter(prefix="/v1", tags=["developers"])
+
+
+def _error(status: int, codigo: str, mensaje: str) -> HTTPException:
+    return HTTPException(status, detail={"error": codigo, "mensaje": mensaje})
+
+
+# ── Piezas reemplazables en las pruebas ─────────────────────────────────────────────────────────────────────
+
+def get_repo_destinos() -> entregas.RepoDestinos:
+    return entregas.RepoDestinosSql()
+
+
+def get_cliente_whatsapp(settings: Annotated[Settings, Depends(get_settings)]):  # type: ignore[no-untyped-def]
+    def crear(simular: bool) -> ClienteWhatsApp:
+        return ClienteWhatsApp(settings.meta_token.get_secret_value(), settings.meta_graph_version, ensayo=simular)
+    return crear
+
+
+def get_descargador(settings: Annotated[Settings, Depends(get_settings)]):  # type: ignore[no-untyped-def]
+    async def bajar(media_id: str) -> media.Archivo:
+        return await media.descargar(media_id, settings.meta_token.get_secret_value(), settings.meta_graph_version)
+    return bajar
+
+
+async def _linea_webhook(repo: RepoMensajes, llave: Llave, pnid: str) -> None:
+    motor = await repo.motor_linea(llave.tenant_id, pnid)
+    if motor is None:
+        raise _error(404, "linea_no_encontrada", "Esa línea no existe o no pertenece a tu empresa")
+    if motor != "webhook":
+        raise _error(409, "linea_no_conectada",
+                     "La línea aún no está conectada a tu sistema; pídele a Cadabra que la active en modo developer")
+
+
+# ── Endpoints con API key ───────────────────────────────────────────────────────────────────────────────────
+
+@router.get("/ping")
+async def ping(llave: Annotated[Llave, Depends(requiere())],
+               repo: Annotated[RepoMensajes, Depends(get_repo_mensajes)]) -> dict[str, Any]:
+    """Prueba de conexión: si responde, la llave funciona."""
+    return {"ok": True, "empresa": llave.tenant_id, "modo": llave.modo, "permisos": list(llave.scopes),
+            "lineas": await repo.lineas(llave.tenant_id)}
+
+
+@router.post("/messages")
+async def enviar_mensaje(
+    mensaje: Mensaje,
+    llave: Annotated[Llave, Depends(requiere("messages:send"))],
+    repo: Annotated[RepoMensajes, Depends(get_repo_mensajes)],
+    crear_cliente: Annotated[Any, Depends(get_cliente_whatsapp)],
+) -> dict[str, Any]:
+    """Envía un mensaje por WhatsApp. Fuera de las 24 h desde el último mensaje del cliente, solo plantillas."""
+    await _linea_webhook(repo, llave, mensaje.linea)
+    if mensaje.tipo != "plantilla" and not dentro_de_ventana(await repo.ultimo_entrante(llave.tenant_id, mensaje.linea, mensaje.para)):
+        raise _error(422, "fuera_de_ventana",
+                     "Pasaron más de 24 h desde el último mensaje de este cliente (o nunca escribió): "
+                     "WhatsApp solo permite enviarle una plantilla aprobada")
+    simulado = llave.modo == "test"
+    status, datos = await crear_cliente(simulado).enviar_y_responder(mensaje.linea, cuerpo_meta(mensaje))
+    if status >= 400:
+        e = datos.get("error") or {}
+        raise _error(502, "whatsapp_rechazo", f"WhatsApp rechazó el mensaje: {e.get('message') or status}"
+                     + (f" (código {e['code']})" if e.get("code") else ""))
+    mid = ((datos.get("messages") or [{}])[0]).get("id")
+    if not simulado:
+        await repo.guardar_saliente(llave.tenant_id, mensaje.linea, mensaje.para, texto_para_historial(mensaje),
+                                    mensaje.tipo, mid,
+                                    "api_plantilla" if mensaje.tipo == "plantilla" else "api_mensaje")
+    return {"ok": True, "mensaje_id": mid, "simulado": simulado}
+
+
+@router.get("/media/{media_id}")
+async def descargar_media(
+    media_id: str, request: Request,
+    llave: Annotated[Llave, Depends(requiere("media:read"))],
+    bajar: Annotated[Any, Depends(get_descargador)],
+) -> Response:
+    if await media_de(request.app.state.redis, media_id) != llave.tenant_id:
+        raise _error(404, "media_no_encontrado", "Ese archivo no existe, venció (30 días) o no es de tu empresa")
+    try:
+        archivo = await bajar(media_id)
+    except media.ArchivoMuyGrande:
+        raise _error(413, "media_muy_grande", "El archivo supera 25 MB") from None
+    except Exception:
+        log.exception("no se pudo descargar el archivo desde Meta")
+        raise _error(502, "media_no_disponible", "WhatsApp no entregó el archivo; reintenta en unos segundos") from None
+    return Response(archivo.contenido, media_type=archivo.mime or "application/octet-stream")
+
+
+class ConfigWebhook(BaseModel):
+    url: str = Field(min_length=10, max_length=2000)
+
+
+def _vista_destino(d: entregas.Destino, settings: Settings) -> dict[str, Any]:
+    return {"phone_number_id": d.phone_number_id, "url": d.url, "activo": d.activo, "eventos": list(d.eventos),
+            "secreto": secreto_destino(settings.firma_maestra.get_secret_value(), d.id, d.version_secreto)}
+
+
+# Lógica de webhooks por tenant: la usan las rutas con API key (el developer) y las de administración (el panel,
+# que pasa la empresa de la sesión del usuario).
+
+def _sin_destino() -> HTTPException:
+    return _error(404, "webhook_no_configurado", "Esta línea aún no tiene URL de webhook")
+
+
+async def _webhook_guardar(tenant: int, pnid: str, url: str, settings: Settings, repo: RepoMensajes,
+                           destinos: entregas.RepoDestinos) -> dict[str, Any]:
+    if await repo.motor_linea(tenant, pnid) is None:
+        raise _error(404, "linea_no_encontrada", "Esa línea no existe o no pertenece a tu empresa")
+    problema = await entregas.problema_url(url)
+    if problema:
+        raise _error(422, "url_invalida", problema)
+    return _vista_destino(await destinos.guardar(tenant, pnid, url), settings)
+
+
+async def _webhook_rotar(tenant: int, pnid: str, settings: Settings,
+                         destinos: entregas.RepoDestinos) -> dict[str, Any]:
+    d = await destinos.rotar(tenant, pnid)
+    if d is None:
+        raise _sin_destino()
+    return _vista_destino(d, settings)
+
+
+async def _webhook_probar(tenant: int, pnid: str, settings: Settings,
+                          destinos: entregas.RepoDestinos) -> dict[str, Any]:
+    async def sin_reintentos(_espera: float, _trabajo: dict[str, Any]) -> None:
+        return None
+
+    r = await entregas.entregar(tenant, pnid, evento_de_prueba(pnid), 1, destinos,
+                                settings.firma_maestra.get_secret_value(), settings.webhook_timeout_segundos,
+                                settings.webhook_max_fallas, sin_reintentos)
+    if r is None:
+        raise _error(404, "webhook_no_configurado", "Esta línea no tiene una URL de webhook activa")
+    return {"ok": r.ok, "http_status": r.status, "ms": r.ms, "error": r.error}
+
+
+@router.put("/lineas/{pnid}/webhook")
+async def configurar_webhook(
+    pnid: str, cfg: ConfigWebhook,
+    llave: Annotated[Llave, Depends(requiere("webhooks:manage"))],
+    settings: Annotated[Settings, Depends(get_settings)],
+    repo: Annotated[RepoMensajes, Depends(get_repo_mensajes)],
+    destinos: Annotated[entregas.RepoDestinos, Depends(get_repo_destinos)],
+) -> dict[str, Any]:
+    """Guarda la URL de tu sistema para esta línea y devuelve el secreto con que se firman los eventos."""
+    return await _webhook_guardar(llave.tenant_id, pnid, cfg.url, settings, repo, destinos)
+
+
+@router.post("/lineas/{pnid}/webhook/rotar-secreto")
+async def rotar_secreto(
+    pnid: str,
+    llave: Annotated[Llave, Depends(requiere("webhooks:manage"))],
+    settings: Annotated[Settings, Depends(get_settings)],
+    destinos: Annotated[entregas.RepoDestinos, Depends(get_repo_destinos)],
+) -> dict[str, Any]:
+    return await _webhook_rotar(llave.tenant_id, pnid, settings, destinos)
+
+
+@router.post("/lineas/{pnid}/webhook/prueba")
+async def probar_webhook(
+    pnid: str,
+    llave: Annotated[Llave, Depends(requiere("webhooks:manage"))],
+    settings: Annotated[Settings, Depends(get_settings)],
+    destinos: Annotated[entregas.RepoDestinos, Depends(get_repo_destinos)],
+) -> dict[str, Any]:
+    """Envía ahora un mensaje.recibido de ejemplo (con "prueba": true), firmado igual que los reales."""
+    return await _webhook_probar(llave.tenant_id, pnid, settings, destinos)
+
+
+@router.get("/webhook/entregas")
+async def listar_entregas(
+    llave: Annotated[Llave, Depends(requiere("webhooks:manage"))],
+    destinos: Annotated[entregas.RepoDestinos, Depends(get_repo_destinos)],
+    limite: Annotated[int, Query(ge=1, le=200)] = 50,
+    linea: Annotated[str | None, Query(description="phone_number_id: solo las entregas de esa línea")] = None,
+) -> dict[str, Any]:
+    return {"entregas": await destinos.listar(llave.tenant_id, limite, linea)}
+
+
+# ── Solo Cadabra ────────────────────────────────────────────────────────────────────────────────────────────
+
+class NuevaLlave(BaseModel):
+    empresa: int = Field(gt=0)
+    nombre: str = Field(min_length=1, max_length=100)
+    modo: Literal["live", "test"] = "live"
+
+
+@router.post("/admin/api-keys", dependencies=[Depends(autorizar)], tags=["administración"])
+async def crear_llave(nueva: NuevaLlave, repo: Annotated[RepoLlaves, Depends(get_repo_llaves)]) -> dict[str, Any]:
+    """La llave completa aparece SOLO en esta respuesta; en la base queda el hash."""
+    llave, prefijo, hash_ = generar(nueva.modo)
+    id_ = await repo.crear(nueva.empresa, nueva.nombre, prefijo, hash_, nueva.modo)
+    log.info("api key creada", extra={"datos": {"empresa": nueva.empresa, "prefijo": prefijo, "modo": nueva.modo}})
+    return {"id": id_, "llave": llave, "prefijo": prefijo, "modo": nueva.modo,
+            "aviso": "Guárdala ahora: no se vuelve a mostrar"}
+
+
+@router.get("/admin/empresas/{empresa}/api-keys", dependencies=[Depends(autorizar)], tags=["administración"])
+async def admin_listar_llaves(empresa: int, repo: Annotated[RepoLlaves, Depends(get_repo_llaves)]) -> dict[str, Any]:
+    """Llaves vigentes (sin la llave: solo el prefijo)."""
+    return {"llaves": await repo.listar(empresa)}
+
+
+@router.delete("/admin/empresas/{empresa}/api-keys/{id_}", dependencies=[Depends(autorizar)], tags=["administración"])
+async def admin_revocar_llave(empresa: int, id_: str,
+                              repo: Annotated[RepoLlaves, Depends(get_repo_llaves)]) -> dict[str, Any]:
+    if not await repo.revocar(empresa, id_):
+        raise _error(404, "llave_no_encontrada", "La llave no existe o ya estaba revocada")
+    log.info("api key revocada", extra={"datos": {"empresa": empresa, "id": id_}})
+    return {"ok": True}
+
+
+# Webhook por línea, operado desde el panel (sección Desarrolladores). El panel valida que la línea sea de la
+# empresa del usuario antes de llamar; aquí además cada consulta filtra por esa empresa.
+
+@router.get("/admin/empresas/{empresa}/lineas/{pnid}/webhook", dependencies=[Depends(autorizar)],
+            tags=["administración"])
+async def admin_ver_webhook(
+    empresa: int, pnid: str,
+    settings: Annotated[Settings, Depends(get_settings)],
+    destinos: Annotated[entregas.RepoDestinos, Depends(get_repo_destinos)],
+) -> dict[str, Any]:
+    d = await destinos.obtener(empresa, pnid)
+    return {"webhook": _vista_destino(d, settings) if d else None}
+
+
+@router.put("/admin/empresas/{empresa}/lineas/{pnid}/webhook", dependencies=[Depends(autorizar)],
+            tags=["administración"])
+async def admin_configurar_webhook(
+    empresa: int, pnid: str, cfg: ConfigWebhook,
+    settings: Annotated[Settings, Depends(get_settings)],
+    repo: Annotated[RepoMensajes, Depends(get_repo_mensajes)],
+    destinos: Annotated[entregas.RepoDestinos, Depends(get_repo_destinos)],
+) -> dict[str, Any]:
+    return await _webhook_guardar(empresa, pnid, cfg.url, settings, repo, destinos)
+
+
+@router.post("/admin/empresas/{empresa}/lineas/{pnid}/webhook/rotar-secreto", dependencies=[Depends(autorizar)],
+             tags=["administración"])
+async def admin_rotar_secreto(
+    empresa: int, pnid: str,
+    settings: Annotated[Settings, Depends(get_settings)],
+    destinos: Annotated[entregas.RepoDestinos, Depends(get_repo_destinos)],
+) -> dict[str, Any]:
+    return await _webhook_rotar(empresa, pnid, settings, destinos)
+
+
+@router.post("/admin/empresas/{empresa}/lineas/{pnid}/webhook/prueba", dependencies=[Depends(autorizar)],
+             tags=["administración"])
+async def admin_probar_webhook(
+    empresa: int, pnid: str,
+    settings: Annotated[Settings, Depends(get_settings)],
+    destinos: Annotated[entregas.RepoDestinos, Depends(get_repo_destinos)],
+) -> dict[str, Any]:
+    return await _webhook_probar(empresa, pnid, settings, destinos)
+
+
+@router.get("/admin/empresas/{empresa}/webhook/entregas", dependencies=[Depends(autorizar)], tags=["administración"])
+async def admin_listar_entregas(
+    empresa: int,
+    destinos: Annotated[entregas.RepoDestinos, Depends(get_repo_destinos)],
+    limite: Annotated[int, Query(ge=1, le=200)] = 30,
+    linea: Annotated[str | None, Query()] = None,
+) -> dict[str, Any]:
+    return {"entregas": await destinos.listar(empresa, limite, linea)}

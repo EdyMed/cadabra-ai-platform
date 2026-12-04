@@ -117,3 +117,31 @@ def test_clave_con_caracteres_no_ascii_da_401(entorno):
     # PowerShell puede mandar el encabezado con bytes latin-1; Starlette lo decodifica a un str no ASCII
     r = c.post("/v1/lineas", json=ALTA, headers={"X-Cadabra-Admin": "clave-\u00e1dmin".encode("latin-1")})
     assert r.status_code == 401
+
+
+def test_linea_de_developer_se_conecta_aunque_el_worker_este_en_ensayo(entorno):
+    c, registro, meta = entorno(ensayo=True)
+    r = _post(c, {**ALTA, "motor": "webhook"}).json()
+    assert (r["motor"], r["webhook"], r["aviso"]) == ("webhook", "plataforma", None)
+    assert meta.apuntadas and registro.motores == {ALTA["phone_number_id"]: "webhook"}
+
+
+def test_linea_del_agente_sigue_exigiendo_worker_sin_ensayo(entorno):
+    c, _, _ = entorno(ensayo=True)
+    assert _post(c).json()["motor"] == "n8n"
+
+
+def test_otras_lineas_de_developer_no_vuelven_a_n8n():
+    assert "not in ('n8n', 'webhook')" in str(lineas.SQL_OTRAS_A_N8N)
+
+
+def test_cambiar_motor_de_una_linea(entorno):
+    c, registro, meta = entorno()
+    pnid = ALTA["phone_number_id"]
+    r = c.put(f"/v1/lineas/{pnid}/motor", json={"empresa": 4, "motor": "webhook"},
+              headers={"X-Cadabra-Admin": CLAVE}).json()
+    assert r["motor"] == "webhook" and registro.motores[pnid] == "webhook" and meta.apuntadas
+    r = c.put(f"/v1/lineas/{pnid}/motor", json={"empresa": 4, "motor": "n8n"},
+              headers={"X-Cadabra-Admin": CLAVE}).json()
+    assert r["motor"] == "n8n" and meta.quitadas == [pnid]
+    assert c.put(f"/v1/lineas/{pnid}/motor", json={"empresa": 4, "motor": "webhook"}).status_code == 401

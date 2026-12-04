@@ -19,11 +19,12 @@ from cadabra.conversations import entrada, multimedia, turno
 from cadabra.conversations.buzon import Buzon
 from cadabra.core.config import get_settings
 from cadabra.core.logging import configurar_logs
+from cadabra.developers.mensajes import RepoMensajesSql
 from cadabra.integrations.n8n import ClienteN8n
 from cadabra.messaging import media
 from cadabra.messaging.meta_eventos import ids_de_mensajes
 from cadabra.messaging.whatsapp_api import ClienteWhatsApp
-from cadabra.workers.broker import broker
+from cadabra.workers.broker import broker, broker_webhooks
 
 log = logging.getLogger(__name__)
 
@@ -47,6 +48,7 @@ async def _latir() -> None:
 async def al_iniciar(state: TaskiqState) -> None:
     settings = get_settings()
     configurar_logs(settings.log_level)
+    await broker_webhooks.startup()   # solo para encolar entregas a developers (las procesa su propio worker)
     state.latido = asyncio.create_task(_latir())
     log.info("worker iniciado", extra={"datos": {"modo_ensayo": settings.modo_ensayo, "modelo": settings.modelo}})
 
@@ -58,6 +60,7 @@ async def al_detener(state: TaskiqState) -> None:
         tarea.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await tarea
+    await broker_webhooks.shutdown()
 
 
 @lru_cache
@@ -87,6 +90,11 @@ async def _leer_medio(media_id: str, medio: multimedia.Medio) -> str:
     return await multimedia.a_texto(medio, archivo, cliente, s.modelo_audio, s.modelo_vision)
 
 
+async def _entregar_a_developer(tenant_id: int, pnid: str, evento: dict[str, Any]) -> None:
+    from cadabra.workers.tareas_webhooks import entregar
+    await entregar.kiq(tenant_id, pnid, evento, 1)
+
+
 async def _agendar_turno(tenant_id: int, conversacion: str, message_id: str) -> None:
     await procesar_turno.kiq(tenant_id, conversacion, message_id)
 
@@ -97,6 +105,7 @@ async def procesar_evento_whatsapp(evento: dict[str, Any]) -> None:
     await entrada.procesar_evento(evento, entrada.Dependencias(
         buzon=Buzon(_redis()), redis=_redis(), settings=get_settings(), whatsapp=_whatsapp(), n8n=_n8n(),
         agendar_turno=_agendar_turno, leer_medio=_leer_medio,
+        entregar_a_developer=_entregar_a_developer, registrar_developer=RepoMensajesSql().registrar_evento,
     ))
 
 

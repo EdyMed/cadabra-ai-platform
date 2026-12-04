@@ -25,7 +25,13 @@ class Settings(BaseSettings):
     # Alta de líneas (POST /v1/lineas, lo llama el panel tras el Embedded Signup). Sin clave, el endpoint no opera.
     admin_clave: SecretStr = SecretStr("")         # encabezado X-Cadabra-Admin
     url_publica: str = "https://plataforma.appcadabra.cl"   # a dónde apunta el webhook propio de cada línea
-    motor_lineas_nuevas: Literal["codigo", "n8n"] = "codigo"
+    motor_lineas_nuevas: Literal["codigo", "n8n", "webhook"] = "codigo"
+
+    # Developers (motor 'webhook', API keys, webhooks salientes)
+    firma_maestra: SecretStr = SecretStr("")       # deriva el secreto de firma de cada destino (developers/firma.py)
+    limite_api_minuto: int = 60                    # llamadas por minuto por API key
+    webhook_timeout_segundos: float = 10.0         # espera máxima a la respuesta del sistema del developer
+    webhook_max_fallas: int = 20                   # fallas seguidas antes de pausar el destino
     # Ventana para descartar reintentos de Meta del mismo message_id.
     dedupe_ttl_segundos: int = 172_800
 

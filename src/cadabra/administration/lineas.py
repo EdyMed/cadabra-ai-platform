@@ -3,8 +3,9 @@
 POST /v1/lineas  (encabezado X-Cadabra-Admin = CADABRA_ADMIN_CLAVE)
   1. registra la empresa (platform.tenants) y la línea (platform.lineas) con el motor pedido
      (por defecto CADABRA_MOTOR_LINEAS_NUEVAS); las otras líneas de la empresa vuelven a 'n8n'
-     (en el panel, una empresa = una línea activa)
-  2. motor 'codigo' → le pone a la línea su webhook propio en Meta apuntando a la plataforma
+     (en el panel, una empresa = una línea activa), salvo las de developers ('webhook'), que no se tocan
+  2. motor 'codigo' o 'webhook' → le pone a la línea su webhook propio en Meta apuntando a la plataforma
+     ('webhook' = la responde el sistema del developer; ver cadabra/developers)
      (lo mismo que hace scripts/linea_webhook.ps1 -Accion activar, pero automático)
   3. si algo impide que la plataforma responda (worker caído o en modo ensayo, Meta rechaza el webhook porque el
      usuario del sistema no tiene acceso a la WABA del cliente) la línea queda en 'n8n', que sigue respondiendo,
@@ -47,14 +48,14 @@ SQL_LINEA = text("""
 """)
 SQL_OTRAS_A_N8N = text("""
     update platform.lineas set motor = 'n8n', actualizado_en = now()
-    where tenant_id = :empresa and phone_number_id <> :pnid and motor <> 'n8n'
+    where tenant_id = :empresa and phone_number_id <> :pnid and motor not in ('n8n', 'webhook')
 """)
 SQL_MOTOR = text("""
     update platform.lineas set motor = :motor, actualizado_en = now()
     where tenant_id = :empresa and phone_number_id = :pnid
 """)
 
-Motor = Literal["codigo", "n8n"]
+Motor = Literal["codigo", "n8n", "webhook"]
 
 
 class AltaLinea(BaseModel):
@@ -138,8 +139,11 @@ def autorizar(settings: Annotated[Settings, Depends(get_settings)],
         raise HTTPException(401)
 
 
-async def motivo_para_no_responder(redis: Redis, settings: Settings) -> str | None:
-    """None si la plataforma puede atender una línea ya; si no, el motivo (se queda en n8n)."""
+async def motivo_para_no_responder(redis: Redis, settings: Settings, ensayo_importa: bool = True) -> str | None:
+    """None si la plataforma puede atender una línea ya; si no, el motivo (se queda en n8n).
+
+    ensayo_importa=False para 'webhook': el modo ensayo apaga las respuestas del agente, no la entrega al developer.
+    """
     if not settings.meta_token.get_secret_value() or not settings.meta_verify_token.get_secret_value():
         return "falta CADABRA_META_TOKEN o CADABRA_META_VERIFY_TOKEN en plataforma-api"
     try:
@@ -152,7 +156,7 @@ async def motivo_para_no_responder(redis: Redis, settings: Settings) -> str | No
         ensayo = json.loads(latido)["modo_ensayo"]
     except (ValueError, KeyError, TypeError):
         ensayo = settings.modo_ensayo
-    return "el worker está en modo ensayo (no respondería)" if ensayo else None
+    return "el worker está en modo ensayo (no respondería)" if ensayo and ensayo_importa else None
 
 
 # ── Endpoint ─────────────────────────────────────────────────────────────────────────────────────────────────
@@ -168,14 +172,14 @@ async def alta_linea(
     """Registra la línea de una empresa y, si va al motor de código, le pone su webhook propio en Meta."""
     pedido: Motor = alta.motor or settings.motor_lineas_nuevas
     aviso = None
-    if pedido == "codigo":
-        aviso = await motivo_para_no_responder(request.app.state.redis, settings)
-    motor: Motor = "codigo" if pedido == "codigo" and aviso is None else "n8n"
+    if pedido != "n8n":
+        aviso = await motivo_para_no_responder(request.app.state.redis, settings, ensayo_importa=pedido == "codigo")
+    motor: Motor = pedido if pedido != "n8n" and aviso is None else "n8n"
 
     # Primero la base: cuando Meta empiece a mandar a la plataforma, la línea ya debe estar registrada.
     await registro.guardar(alta, motor)
 
-    if motor == "codigo":
+    if motor != "n8n":
         url = f"{settings.url_publica.rstrip('/')}/webhooks/whatsapp"
         try:
             await meta.apuntar(alta.phone_number_id, url, settings.meta_verify_token.get_secret_value())
@@ -192,4 +196,45 @@ async def alta_linea(
     log.info("alta de línea", extra={"datos": {"empresa": alta.empresa, "pnid": alta.phone_number_id,
                                                "pedido": pedido, "motor": motor, "aviso": aviso}})
     return ResultadoAlta(empresa=alta.empresa, phone_number_id=alta.phone_number_id, motor=motor,
-                         webhook="plataforma" if motor == "codigo" else "n8n", aviso=aviso)
+                         webhook="plataforma" if motor != "n8n" else "n8n", aviso=aviso)
+
+
+class CambioMotor(BaseModel):
+    empresa: int = Field(gt=0)
+    motor: Motor
+
+
+@router.put("/{pnid}/motor", dependencies=[Depends(autorizar)])
+async def cambiar_motor(
+    pnid: str,
+    cambio: CambioMotor,
+    request: Request,
+    settings: Annotated[Settings, Depends(get_settings)],
+    registro: Annotated[Registro, Depends(get_registro)],
+    meta: Annotated[WebhookMeta, Depends(get_webhook_meta)],
+) -> ResultadoAlta:
+    """Cambia quién atiende una línea ya registrada (p. ej. a 'webhook' para un developer). Solo Cadabra.
+
+    Misma regla que el alta: si la plataforma no puede atender, la línea queda en 'n8n' y se informa el motivo.
+    """
+    aviso = None
+    if cambio.motor != "n8n":
+        aviso = await motivo_para_no_responder(request.app.state.redis, settings,
+                                               ensayo_importa=cambio.motor == "codigo")
+    motor: Motor = cambio.motor if aviso is None else "n8n"
+    if motor != "n8n":
+        url = f"{settings.url_publica.rstrip('/')}/webhooks/whatsapp"
+        try:
+            await meta.apuntar(pnid, url, settings.meta_verify_token.get_secret_value())
+        except Exception as e:  # noqa: BLE001
+            aviso, motor = str(e), "n8n"
+    else:
+        try:
+            await meta.quitar(pnid)
+        except Exception as e:  # noqa: BLE001
+            log.warning("no se pudo quitar el webhook propio de la línea", extra={"datos": {"error": str(e)}})
+    await registro.fijar_motor(cambio.empresa, pnid, motor)
+    log.info("cambio de motor", extra={"datos": {"empresa": cambio.empresa, "pnid": pnid, "pedido": cambio.motor,
+                                                 "motor": motor, "aviso": aviso}})
+    return ResultadoAlta(empresa=cambio.empresa, phone_number_id=pnid, motor=motor,
+                         webhook="plataforma" if motor != "n8n" else "n8n", aviso=aviso)

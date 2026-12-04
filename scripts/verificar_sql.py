@@ -13,6 +13,9 @@ from cadabra.administration import lineas
 from cadabra.agents import contexto
 from cadabra.conversations import entrada, puntaje, turno
 from cadabra.core.config import get_settings
+from cadabra.developers import entregas as dev_entregas
+from cadabra.developers import llaves as dev_llaves
+from cadabra.developers import mensajes as dev_mensajes
 from cadabra.messaging import ruteo
 from cadabra.tools import catalogo, crm, gestion
 
@@ -26,6 +29,17 @@ CONSULTAS = {
     "alta_motor": lineas.SQL_MOTOR,
     "guardar_turno": turno.SQL_GUARDAR_TURNO, "registrar_ejecucion": turno.SQL_EJECUCION,
     "registrar_evento": turno.SQL_EVENTO,
+    # Developers (requieren la migración 0004)
+    "dev_resolver_llave": dev_llaves.SQL_RESOLVER, "dev_uso_llave": dev_llaves.SQL_USO,
+    "dev_crear_llave": dev_llaves.SQL_CREAR, "dev_listar_llaves": dev_llaves.SQL_LISTAR,
+    "dev_revocar_llave": dev_llaves.SQL_REVOCAR, "dev_destino_obtener": dev_entregas.SQL_OBTENER,
+    "dev_destino_guardar": dev_entregas.SQL_GUARDAR, "dev_destino_rotar": dev_entregas.SQL_ROTAR,
+    "dev_entrega": dev_entregas.SQL_ENTREGA, "dev_destino_ok": dev_entregas.SQL_OK,
+    "dev_destino_falla": dev_entregas.SQL_FALLA, "dev_entregas_listar": dev_entregas.SQL_LISTAR,
+    "dev_linea_tenant": dev_mensajes.SQL_LINEA_DEL_TENANT, "dev_lineas": dev_mensajes.SQL_LINEAS,
+    "dev_ultimo_entrante": dev_mensajes.SQL_ULTIMO_ENTRANTE, "dev_conversacion": dev_mensajes.SQL_CONVERSACION,
+    "dev_mensaje": dev_mensajes.SQL_MENSAJE, "dev_estado": dev_mensajes.SQL_ESTADO,
+    "dev_historial_panel": dev_mensajes.SQL_HISTORIAL_PANEL, "dev_uso": dev_mensajes.SQL_USO,
     # guardar_en_crm arma su SQL según los campos: se verifica con todas las columnas permitidas.
     "crm_insertar": text("insert into crm.crm_leads (" + ", ".join(crm.COLUMNAS) + ", empresa, contact_id, phone) values ("
                          + ", ".join(f":{c}" for c in crm.COLUMNAS) + ", :empresa, :contact_id, :phone) returning id"),

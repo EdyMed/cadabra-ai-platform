@@ -1,6 +1,7 @@
 """Puerta de entrada: decide qué motor atiende cada evento de Meta, según la línea (platform.lineas.motor).
 
   motor = 'codigo'          → lo atiende la plataforma (cola → workers)
+  motor = 'webhook'         → también entra a la plataforma, que lo entrega al sistema del developer
   motor = 'n8n' o sin línea → se reenvía a n8n TAL CUAL (mismo cuerpo, misma firma), y n8n sigue igual que hoy
 
 Cambiar una línea de motor = un UPDATE en platform.lineas; aplica en menos de CACHE_SEGUNDOS.
@@ -41,9 +42,9 @@ class Ruteo:
         return motor
 
     async def destino(self, evento: dict[str, Any]) -> str:
-        """'plataforma' si alguna línea del evento está en código; si no, 'n8n' (incluye eventos sin número)."""
+        """'plataforma' si alguna línea del evento está en código o webhook; si no, 'n8n' (incluye sin número)."""
         for pnid in numeros_del_evento(evento):
-            if await self._motor(pnid) == "codigo":
+            if await self._motor(pnid) in ("codigo", "webhook"):
                 return "plataforma"
         return "n8n"
 

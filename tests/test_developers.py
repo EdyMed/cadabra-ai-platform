@@ -1,0 +1,476 @@
+"""Developers: firma, eventos, API keys, /v1/messages, medios, entregas con reintentos y no-regresión de la entrada."""
+import json
+import time
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+
+import fakeredis
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+from cadabra.api import main
+from cadabra.conversations import entrada
+from cadabra.core.config import Settings, get_settings
+from cadabra.developers import api, entregas, firma, llaves, mensajes
+from cadabra.developers.eventos import evento_de_prueba, eventos_para_developer
+
+MAESTRA = "maestra-de-prueba"
+LLAVE_LIVE, LLAVE_TEST, LLAVE_SOLO_MEDIA = "cbr_live_aaaa", "cbr_test_bbbb", "cbr_live_cccc"
+PN, PN_AJENO, PN_AGENTE = "111111111111111", "222222222222222", "333333333333333"
+PN_OTRO_CLIENTE = "444444444444444"   # segunda línea del mismo developer (otro cliente suyo)
+
+
+# ── Firma ───────────────────────────────────────────────────────────────────────────────────────────────────
+
+def test_firma_valida_y_rechaza_alteraciones():
+    s = firma.secreto_destino(MAESTRA, "dest-1", 1)
+    assert s.startswith("whsec_") and s == firma.secreto_destino(MAESTRA, "dest-1", 1)
+    assert s != firma.secreto_destino(MAESTRA, "dest-1", 2)   # rotar = otro secreto
+    ts, cuerpo = int(time.time()), b'{"a":1}'
+    f = firma.firmar(s, ts, cuerpo)
+    assert firma.firma_valida(s, str(ts), cuerpo, f)
+    assert not firma.firma_valida(s, str(ts), b'{"a":2}', f)
+    assert not firma.firma_valida("whsec_otro", str(ts), cuerpo, f)
+    assert not firma.firma_valida(s, str(ts - 3600), cuerpo, firma.firmar(s, ts - 3600, cuerpo))   # repetición
+
+
+# ── Eventos ─────────────────────────────────────────────────────────────────────────────────────────────────
+
+def _evento_meta(campo="messages", **valor):
+    return {"entry": [{"changes": [{"field": campo, "value": {
+        "metadata": {"phone_number_id": PN, "display_phone_number": "+56 9 1111 1111"}, **valor}}]}]}
+
+
+def test_eventos_mensaje_estado_y_eco():
+    ev = _evento_meta(contacts=[{"wa_id": "569", "profile": {"name": "Carolina"}}],
+                      messages=[{"id": "w1", "from": "569", "timestamp": "1764770700", "type": "text",
+                                 "text": {"body": "hola"}},
+                                {"id": "w2", "from": "569", "type": "image", "image": {"id": "M1", "caption": "foto"}}],
+                      statuses=[{"id": "w0", "status": "read", "recipient_id": "569"}])
+    salida = eventos_para_developer(ev)
+    tipos = [e["evento"] for _, e in salida]
+    assert tipos == ["mensaje.recibido", "mensaje.recibido", "mensaje.estado"]
+    r = salida[0][1]
+    assert (r["contacto"], r["mensaje"]["texto"], r["fecha"]) == (
+        {"telefono": "569", "nombre": "Carolina"}, "hola", "2025-12-03T14:05:00Z")
+    assert salida[1][1]["mensaje"]["media_id"] == "M1"
+    assert salida[2][1]["estado"]["estado"] == "read"
+    assert r["evento_id"] == eventos_para_developer(ev)[0][1]["evento_id"]   # estable: permite deduplicar
+    eco = eventos_para_developer(_evento_meta("smb_message_echoes", message_echoes=[
+        {"id": "e1", "to": "569", "type": "text", "text": {"body": "te respondo yo"}}]))
+    assert eco[0][1]["evento"] == "mensaje.enviado_desde_app"
+
+
+# ── Entorno de la API ───────────────────────────────────────────────────────────────────────────────────────
+
+class LlavesFalsas:
+    def __init__(self):
+        self.creadas = []
+
+    async def resolver(self, hash_):
+        tabla = {llaves.hash_llave(LLAVE_LIVE): llaves.Llave("k1", 4, llaves.SCOPES, "live"),
+                 llaves.hash_llave(LLAVE_TEST): llaves.Llave("k2", 4, llaves.SCOPES, "test"),
+                 llaves.hash_llave(LLAVE_SOLO_MEDIA): llaves.Llave("k3", 4, ("media:read",), "live")}
+        return tabla.get(hash_)
+
+    async def crear(self, tenant_id, nombre, prefijo, hash_, modo):
+        self.creadas.append((tenant_id, prefijo, hash_, modo))
+        return "nueva"
+
+    async def listar(self, tenant_id):
+        return [{"id": "k1", "prefijo": "cbr_live_aaaa…", "tenant": tenant_id}] if tenant_id == 4 else []
+
+    async def revocar(self, tenant_id, id_):
+        return tenant_id == 4 and id_ == "k1"
+
+
+class MensajesFalsos:
+    def __init__(self):
+        self.lineas_por_tenant = {4: {PN: "webhook", PN_AGENTE: "codigo", PN_OTRO_CLIENTE: "webhook"},
+                                  9: {PN_AJENO: "webhook"}}
+        self.ultimo: datetime | None = datetime.now(UTC) - timedelta(hours=1)   # último entrante en la línea PN
+        self.salientes = []
+
+    async def motor_linea(self, tenant_id, pnid):
+        return self.lineas_por_tenant.get(tenant_id, {}).get(pnid)
+
+    async def lineas(self, tenant_id):
+        return [{"phone_number_id": p, "motor": m} for p, m in self.lineas_por_tenant.get(tenant_id, {}).items()]
+
+    async def ultimo_entrante(self, tenant_id, pnid, tel):
+        return self.ultimo if pnid == PN else None   # la ventana es por línea
+
+    async def registrar_evento(self, *a):
+        pass
+
+    async def guardar_saliente(self, tenant_id, pnid, tel, texto, tipo, mid, metrica):
+        self.salientes.append((tenant_id, pnid, tel, texto, mid, metrica))
+
+
+class DestinosFalsos:
+    def __init__(self, activo=True, url="https://dev.example.com/hook"):
+        self.destino = entregas.Destino("dest-1", 4, PN, url, 1, entregas_tipos(), activo)
+        self.registros, self.fallas = [], 0
+
+    async def obtener(self, tenant_id, pnid):
+        return self.destino if self.destino and tenant_id == self.destino.tenant_id and pnid == PN else None
+
+    async def guardar(self, tenant_id, pnid, url):
+        self.destino = entregas.Destino("dest-1", tenant_id, pnid, url, 1, entregas_tipos(), True)
+        return self.destino
+
+    async def rotar(self, tenant_id, pnid):
+        d = self.destino
+        self.destino = entregas.Destino(d.id, d.tenant_id, d.phone_number_id, d.url, d.version_secreto + 1,
+                                        d.eventos, d.activo)
+        return self.destino
+
+    async def registrar(self, destino, evento, intento, estado, status, ms, error):
+        self.registros.append((intento, estado, status))
+
+    async def marcar_ok(self, destino):
+        self.fallas = 0
+
+    async def marcar_falla(self, destino, maximo):
+        self.fallas += 1
+        return self.fallas < maximo
+
+    async def listar(self, tenant_id, limite, pnid=None):
+        return [{"intento": i, "estado": e} for i, e, _ in self.registros][:limite]
+
+
+def entregas_tipos():
+    return ("mensaje.recibido", "mensaje.estado", "mensaje.enviado_desde_app")
+
+
+class WhatsAppFalso:
+    def __init__(self, simular, status=200, datos=None):
+        self.ensayo, self.status, self.datos, self.enviados = simular, status, datos, []
+
+    async def enviar_y_responder(self, pnid, cuerpo):
+        self.enviados.append((pnid, cuerpo))
+        if self.ensayo:
+            return 200, {"messages": [{"id": "wamid.SIMULADO.1"}]}
+        return self.status, self.datos or {"messages": [{"id": "wamid.REAL"}]}
+
+
+async def url_ok(url):
+    return None
+
+
+@pytest.fixture
+def entorno(monkeypatch):
+    monkeypatch.setattr(entregas, "problema_url", url_ok)
+
+    def armar(limite=60, meta_status=200, meta_datos=None, http=None):
+        app = main.create_app()
+        servidor = fakeredis.FakeServer()
+        app.state.redis = fakeredis.FakeAsyncRedis(server=servidor)
+        ajustes = Settings(admin_clave="adm", firma_maestra=MAESTRA, limite_api_minuto=limite, meta_token="tok")
+        estado = SimpleNamespace(llaves=LlavesFalsas(), msj=MensajesFalsos(), destinos=DestinosFalsos(),
+                                 clientes=[], redis=fakeredis.FakeRedis(server=servidor))
+
+        def crear(simular):
+            c = WhatsAppFalso(simular, meta_status, meta_datos)
+            estado.clientes.append(c)
+            return c
+
+        app.dependency_overrides[get_settings] = lambda: ajustes
+        app.dependency_overrides[llaves.get_repo_llaves] = lambda: estado.llaves
+        app.dependency_overrides[mensajes.get_repo_mensajes] = lambda: estado.msj
+        app.dependency_overrides[api.get_repo_destinos] = lambda: estado.destinos
+        app.dependency_overrides[api.get_cliente_whatsapp] = lambda: crear
+
+        async def bajar(media_id):
+            from cadabra.messaging.media import Archivo
+            return Archivo(b"JPEG", "image/jpeg")
+        app.dependency_overrides[api.get_descargador] = lambda: bajar
+        return TestClient(app), estado
+    return armar
+
+
+def _auth(llave=LLAVE_LIVE):
+    return {"Authorization": f"Bearer {llave}"}
+
+
+TEXTO = {"linea": PN, "para": "56912345678", "tipo": "texto", "texto": "hola"}
+
+
+# ── API keys ────────────────────────────────────────────────────────────────────────────────────────────────
+
+def test_ping_con_y_sin_llave(entorno):
+    c, _ = entorno()
+    assert c.get("/v1/ping").status_code == 401
+    assert c.get("/v1/ping", headers=_auth("cbr_live_noexiste")).json()["detail"]["error"] == "llave_invalida"
+    r = c.get("/v1/ping", headers=_auth()).json()
+    assert r["ok"] and r["empresa"] == 4 and {x["phone_number_id"] for x in r["lineas"]} == {PN, PN_AGENTE, PN_OTRO_CLIENTE}
+
+
+def test_scope_y_limite_por_minuto(entorno):
+    c, _ = entorno(limite=2)
+    assert c.post("/v1/messages", json=TEXTO, headers=_auth(LLAVE_SOLO_MEDIA)).status_code == 403
+    c2, _ = entorno(limite=2)
+    codigos = [c2.get("/v1/ping", headers=_auth()).status_code for _ in range(3)]
+    assert codigos == [200, 200, 429]
+
+
+def test_admin_crea_llave_y_solo_guarda_el_hash(entorno):
+    c, e = entorno()
+    assert c.post("/v1/admin/api-keys", json={"empresa": 4, "nombre": "n8n"}).status_code == 401
+    r = c.post("/v1/admin/api-keys", json={"empresa": 4, "nombre": "n8n", "modo": "test"},
+               headers={"X-Cadabra-Admin": "adm"}).json()
+    assert r["llave"].startswith("cbr_test_")
+    [(tenant, prefijo, hash_, modo)] = e.llaves.creadas
+    assert (tenant, modo, hash_) == (4, "test", llaves.hash_llave(r["llave"])) and r["llave"] not in prefijo
+
+
+# ── /v1/messages ────────────────────────────────────────────────────────────────────────────────────────────
+
+def test_envia_texto_y_queda_en_historial(entorno):
+    c, e = entorno()
+    r = c.post("/v1/messages", json=TEXTO, headers=_auth()).json()
+    assert (r["mensaje_id"], r["simulado"]) == ("wamid.REAL", False)
+    [(pnid, cuerpo)] = e.clientes[0].enviados
+    assert pnid == PN and cuerpo["text"]["body"] == "hola" and cuerpo["to"] == "56912345678"
+    assert e.msj.salientes == [(4, PN, "56912345678", "hola", "wamid.REAL", "api_mensaje")]
+
+
+def test_ventana_de_24h_es_por_linea(entorno):
+    """El contacto le escribió al cliente A (PN): eso no abre la ventana del cliente B del mismo developer."""
+    c, _e = entorno()
+    r = c.post("/v1/messages", json={**TEXTO, "linea": PN_OTRO_CLIENTE}, headers=_auth())
+    assert r.status_code == 422 and r.json()["detail"]["error"] == "fuera_de_ventana"
+    assert c.post("/v1/messages", json=TEXTO, headers=_auth()).status_code == 200
+
+
+def test_llave_test_simula_y_no_guarda(entorno):
+    c, e = entorno()
+    r = c.post("/v1/messages", json=TEXTO, headers=_auth(LLAVE_TEST)).json()
+    assert r["simulado"] is True and e.clientes[0].ensayo is True and e.msj.salientes == []
+
+
+def test_linea_de_otra_empresa_o_del_agente_no_se_puede_usar(entorno):
+    c, e = entorno()
+    r = c.post("/v1/messages", json={**TEXTO, "linea": PN_AJENO}, headers=_auth())
+    assert r.status_code == 404
+    r = c.post("/v1/messages", json={**TEXTO, "linea": PN_AGENTE}, headers=_auth())
+    assert r.status_code == 409   # línea atendida por el agente Cadabra: el developer no la toca
+    assert e.clientes == []
+
+
+def test_fuera_de_24h_solo_plantillas(entorno):
+    c, e = entorno()
+    e.msj.ultimo = datetime.now(UTC) - timedelta(hours=25)
+    r = c.post("/v1/messages", json=TEXTO, headers=_auth())
+    assert r.status_code == 422 and r.json()["detail"]["error"] == "fuera_de_ventana"
+    e.msj.ultimo = None
+    plantilla = {"linea": PN, "para": "56912345678", "tipo": "plantilla",
+                 "plantilla": {"nombre": "bienvenida", "variables": ["Ana"]}}
+    assert c.post("/v1/messages", json=plantilla, headers=_auth()).status_code == 200
+    cuerpo = e.clientes[0].enviados[0][1]
+    assert cuerpo["template"]["components"][0]["parameters"] == [{"type": "text", "text": "Ana"}]
+
+
+def test_validacion_por_tipo_y_rechazo_de_meta(entorno):
+    c, _ = entorno()
+    assert c.post("/v1/messages", json={**TEXTO, "tipo": "botones"}, headers=_auth()).status_code == 422
+    c2, _ = entorno(meta_status=400, meta_datos={"error": {"message": "Invalid parameter", "code": 100}})
+    r = c2.post("/v1/messages", json=TEXTO, headers=_auth())
+    assert r.status_code == 502 and "código 100" in r.json()["detail"]["mensaje"]
+
+
+def test_cuerpos_meta_de_cada_tipo():
+    def m(**k):
+        return mensajes.cuerpo_meta(mensajes.Mensaje(linea=PN, para="56912345678", **k))
+    assert m(tipo="imagen", url="https://x.cl/a.jpg", texto="mira")["image"] == {"link": "https://x.cl/a.jpg",
+                                                                                   "caption": "mira"}
+    assert m(tipo="documento", url="https://x.cl/a.pdf", nombre_archivo="a.pdf")["document"]["filename"] == "a.pdf"
+    b = m(tipo="botones", texto="¿Sí?", botones=[{"id": "si", "titulo": "Sí"}])["interactive"]
+    assert b["action"]["buttons"][0]["reply"] == {"id": "si", "title": "Sí"}
+
+
+# ── Medios ──────────────────────────────────────────────────────────────────────────────────────────────────
+
+def test_media_solo_de_la_propia_empresa(entorno):
+    c, e = entorno()
+    assert c.get("/v1/media/M1", headers=_auth()).status_code == 404
+    e.redis.set(
+        mensajes.clave_media("M1"), "9")
+    assert c.get("/v1/media/M1", headers=_auth()).status_code == 404   # es de la empresa 9
+    e.redis.set(
+        mensajes.clave_media("M2"), "4")
+    r = c.get("/v1/media/M2", headers=_auth())
+    assert r.status_code == 200 and r.content == b"JPEG" and r.headers["content-type"] == "image/jpeg"
+
+
+# ── Entregas ────────────────────────────────────────────────────────────────────────────────────────────────
+
+def _http(status, capturar=None):
+    def manejar(req):
+        if capturar is not None:
+            capturar.append(req)
+        return httpx.Response(status)
+    return httpx.AsyncClient(transport=httpx.MockTransport(manejar))
+
+
+async def test_entrega_firmada_que_el_developer_puede_verificar(monkeypatch):
+    monkeypatch.setattr(entregas, "problema_url", url_ok)
+    repo, pedidos, agenda = DestinosFalsos(), [], []
+    ev = evento_de_prueba(PN)
+
+    async def programar(espera, trabajo):
+        agenda.append(espera)
+    r = await entregas.entregar(4, PN, ev, 1, repo, MAESTRA, 5, 20, programar, _http(200, pedidos))
+    assert r.ok and repo.registros == [(1, "ok", 200)] and agenda == []
+    req = pedidos[0]
+    secreto = firma.secreto_destino(MAESTRA, "dest-1", 1)
+    assert firma.firma_valida(secreto, req.headers["X-Cadabra-Timestamp"], req.content, req.headers["X-Cadabra-Firma"])
+    assert req.headers["X-Cadabra-Evento-Id"] == ev["evento_id"]
+
+
+async def test_reintentos_y_estado_fallido(monkeypatch):
+    monkeypatch.setattr(entregas, "problema_url", url_ok)
+    repo, agenda = DestinosFalsos(), []
+
+    async def programar(espera, trabajo):
+        agenda.append((espera, trabajo["intento"]))
+    await entregas.entregar(4, PN, evento_de_prueba(PN), 1, repo, MAESTRA, 5, 20, programar, _http(500))
+    assert agenda == [(30, 2)] and repo.registros[-1] == (1, "error", 500)
+    ultimo = len(entregas.REINTENTOS) + 1
+    await entregas.entregar(4, PN, evento_de_prueba(PN), ultimo, repo, MAESTRA, 5, 20, programar, _http(500))
+    assert repo.registros[-1] == (ultimo, "fallido", 500) and len(agenda) == 1   # sin más reintentos
+
+
+async def test_destino_se_pausa_tras_fallas_seguidas(monkeypatch):
+    monkeypatch.setattr(entregas, "problema_url", url_ok)
+    repo, agenda = DestinosFalsos(), []
+
+    async def programar(espera, trabajo):
+        agenda.append(espera)
+    repo.fallas = 19
+    await entregas.entregar(4, PN, evento_de_prueba(PN), 1, repo, MAESTRA, 5, 20, programar, _http(503))
+    assert agenda == []   # pausado: no se agenda reintento
+
+
+async def test_url_privada_no_se_llama():
+    for url in ("http://dev.example.com/h", "https://127.0.0.1/h", "https://user:clave@example.com/h"):
+        assert await entregas.problema_url(url)
+
+
+async def test_reintentos_en_redis_se_toman_una_sola_vez():
+    redis = fakeredis.FakeAsyncRedis()
+    await entregas.programar_en_redis(redis, 30, {"tenant_id": 4, "pnid": PN, "evento": {}, "intento": 2})
+    assert await entregas.reintentos_vencidos(redis) == []
+    vencidos = await entregas.reintentos_vencidos(redis, ahora=time.time() + 31)
+    assert [t["intento"] for t in vencidos] == [2]
+    assert await entregas.reintentos_vencidos(redis, ahora=time.time() + 31) == []
+
+
+def test_prueba_de_webhook_desde_la_api(entorno, monkeypatch):
+    c, _e = entorno()
+    pedidos = []
+    original = entregas.enviar
+
+    async def enviar(destino, evento, maestra, timeout, http=None):
+        return await original(destino, evento, maestra, timeout, _http(200, pedidos))
+    monkeypatch.setattr(entregas, "enviar", enviar)
+    r = c.post(f"/v1/lineas/{PN}/webhook/prueba", headers=_auth()).json()
+    assert r["ok"] and json.loads(pedidos[0].content)["prueba"] is True
+    v1 = c.put(f"/v1/lineas/{PN}/webhook", json={"url": "https://dev.example.com/otro"}, headers=_auth()).json()
+    v2 = c.post(f"/v1/lineas/{PN}/webhook/rotar-secreto", headers=_auth()).json()
+    assert v1["secreto"] != v2["secreto"] and v1["url"] == "https://dev.example.com/otro"
+    assert c.put(f"/v1/lineas/{PN_AJENO}/webhook", json={"url": "https://x.example.com/h"},
+                 headers=_auth()).status_code == 404
+
+
+# ── Entrada: no-regresión de las líneas del agente ──────────────────────────────────────────────────────────
+
+def _sesion_falsa(motores):
+    class Res:
+        def __init__(self, fila):
+            self.fila = fila
+
+        def first(self):
+            return self.fila
+
+    class Sesion:
+        async def execute(self, _sql, params):
+            m = motores.get(params.get("pnid"))
+            return Res(SimpleNamespace(tenant_id=4, motor=m) if m else None)
+
+    @asynccontextmanager
+    async def fabrica():
+        yield Sesion()
+    return fabrica
+
+
+async def test_linea_webhook_va_al_developer_y_no_al_agente(monkeypatch):
+    monkeypatch.setattr(entrada, "sesion_sin_tenant", _sesion_falsa({PN: "webhook"}))
+    entregados, registrados, turnos = [], [], []
+
+    async def agendar(*a):
+        turnos.append(a)
+
+    async def entregar(t, p, ev):
+        entregados.append(ev["evento"])
+
+    async def registrar(tenant, pnid, ev):
+        registrados.append((tenant, pnid, ev["evento"]))
+    dep = entrada.Dependencias(buzon=None, redis=fakeredis.FakeAsyncRedis(), settings=Settings(modo_ensayo=True),
+                               whatsapp=None, n8n=None, agendar_turno=agendar, leer_medio=None,
+                               entregar_a_developer=entregar, registrar_developer=registrar)
+    ev = _evento_meta(messages=[{"id": "w1", "from": "569", "type": "image", "image": {"id": "M9"}}],
+                      statuses=[{"id": "wamid.X", "status": "delivered", "recipient_id": "569"}])
+    await entrada.procesar_evento(ev, dep)
+    assert entregados == ["mensaje.recibido", "mensaje.estado"] and turnos == []
+    assert registrados == [(4, PN, "mensaje.recibido"), (4, PN, "mensaje.estado")]   # historial de ESA línea
+    assert await mensajes.media_de(dep.redis, "M9") == 4
+
+
+async def test_linea_del_agente_no_se_entrega_a_developers(monkeypatch):
+    monkeypatch.setattr(entrada, "sesion_sin_tenant", _sesion_falsa({PN: "codigo"}))
+    entregados = []
+
+    async def entregar(t, p, ev):
+        entregados.append(ev)
+    dep = entrada.Dependencias(buzon=None, redis=None, settings=Settings(modo_ensayo=True), whatsapp=None, n8n=None,
+                               agendar_turno=None, leer_medio=None, entregar_a_developer=entregar)
+    assert await entrada.lineas_webhook(_evento_meta(messages=[{"id": "w1", "from": "569", "type": "text",
+                                                                  "text": {"body": "hola"}}]), dep) == set()
+    assert entregados == []
+
+
+# ── Administración desde el panel (X-Cadabra-Admin + empresa de la sesión) ─────────────────────────────────────
+
+ADM = {"X-Cadabra-Admin": "adm"}
+
+
+def test_admin_llaves_listar_y_revocar(entorno):
+    c, _ = entorno()
+    assert c.get("/v1/admin/empresas/4/api-keys").status_code == 401
+    assert [k["id"] for k in c.get("/v1/admin/empresas/4/api-keys", headers=ADM).json()["llaves"]] == ["k1"]
+    assert c.get("/v1/admin/empresas/9/api-keys", headers=ADM).json()["llaves"] == []
+    assert c.delete("/v1/admin/empresas/9/api-keys/k1", headers=ADM).status_code == 404   # llave de otra empresa
+    assert c.delete("/v1/admin/empresas/4/api-keys/k1", headers=ADM).json()["ok"] is True
+
+
+def test_admin_webhook_por_empresa(entorno, monkeypatch):
+    c, _ = entorno()
+    assert c.get(f"/v1/admin/empresas/4/lineas/{PN}/webhook").status_code == 401
+    w = c.get(f"/v1/admin/empresas/4/lineas/{PN}/webhook", headers=ADM).json()["webhook"]
+    assert w["url"] == "https://dev.example.com/hook" and w["secreto"].startswith("whsec_")
+    assert c.get(f"/v1/admin/empresas/9/lineas/{PN}/webhook", headers=ADM).json()["webhook"] is None
+    r = c.put(f"/v1/admin/empresas/9/lineas/{PN}/webhook", json={"url": "https://x.example.com/h"}, headers=ADM)
+    assert r.status_code == 404   # la línea no es de la empresa 9
+    r = c.put(f"/v1/admin/empresas/4/lineas/{PN}/webhook", json={"url": "https://nuevo.example.com/h"}, headers=ADM)
+    assert r.json()["url"] == "https://nuevo.example.com/h"
+    pedidos = []
+    original = entregas.enviar
+
+    async def enviar(destino, evento, maestra, timeout, http=None):
+        return await original(destino, evento, maestra, timeout, _http(200, pedidos))
+    monkeypatch.setattr(entregas, "enviar", enviar)
+    assert c.post(f"/v1/admin/empresas/4/lineas/{PN}/webhook/prueba", headers=ADM).json()["ok"] is True
+    assert c.get("/v1/admin/empresas/4/webhook/entregas", headers=ADM).json()["entregas"][0]["estado"] == "ok"

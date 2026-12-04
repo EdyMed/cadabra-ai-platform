@@ -53,3 +53,25 @@ class ClienteWhatsApp:
         finally:
             if self._http is None:
                 await http.aclose()
+
+    async def enviar_y_responder(self, phone_number_id: str, cuerpo: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """Para la API de developers: devuelve (status, JSON de Meta) en vez de lanzar, para mostrarle el error.
+
+        En ensayo (llaves cbr_test_) no llama a Meta y simula la respuesta de un envío aceptado.
+        """
+        self.enviados.append(cuerpo)
+        if self.ensayo:
+            return 200, {"messaging_product": "whatsapp", "contacts": [{"wa_id": cuerpo.get("to")}],
+                         "messages": [{"id": f"wamid.SIMULADO.{len(self.enviados)}"}], "simulado": True}
+        http = self._http or httpx.AsyncClient(timeout=15)
+        try:
+            r = await http.post(f"{self._base}/{phone_number_id}/messages", json=cuerpo,
+                                headers={"Authorization": f"Bearer {self._token}"})
+            try:
+                datos = r.json()
+            except ValueError:
+                datos = {"error": {"message": r.text[:300]}}
+            return r.status_code, datos
+        finally:
+            if self._http is None:
+                await http.aclose()

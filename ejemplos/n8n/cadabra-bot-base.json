@@ -1,0 +1,88 @@
+{
+  "name": "Cadabra – bot base",
+  "nodes": [
+    {
+      "parameters": { "httpMethod": "POST", "path": "cadabra", "options": {} },
+      "id": "a1f0c001-0000-4000-8000-000000000001",
+      "name": "Mensaje de Cadabra",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [0, 0],
+      "webhookId": "cadabra-bot-base"
+    },
+    {
+      "parameters": {
+        "action": "hmac",
+        "type": "SHA256",
+        "value": "={{ $json.headers['x-cadabra-timestamp'] + '.' + JSON.stringify($json.body) }}",
+        "dataPropertyName": "firma_calculada",
+        "secret": "PEGA_AQUI_TU_SECRETO_whsec_",
+        "encoding": "hex"
+      },
+      "id": "a1f0c001-0000-4000-8000-000000000002",
+      "name": "Calcular firma",
+      "type": "n8n-nodes-base.crypto",
+      "typeVersion": 1,
+      "position": [220, 0]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "loose" },
+          "conditions": [
+            {
+              "id": "c1",
+              "leftValue": "=sha256={{ $json.firma_calculada }}",
+              "rightValue": "={{ $json.headers['x-cadabra-firma'] }}",
+              "operator": { "type": "string", "operation": "equals" }
+            },
+            {
+              "id": "c2",
+              "leftValue": "={{ $json.body.evento }}",
+              "rightValue": "mensaje.recibido",
+              "operator": { "type": "string", "operation": "equals" }
+            },
+            {
+              "id": "c3",
+              "leftValue": "={{ $json.body.prueba === true }}",
+              "rightValue": false,
+              "operator": { "type": "boolean", "operation": "equals" }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "a1f0c001-0000-4000-8000-000000000003",
+      "name": "¿Firma OK y es un mensaje?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [440, 0]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://plataforma.appcadabra.cl/v1/messages",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ linea: $json.body.linea.phone_number_id, para: $json.body.contacto.telefono, tipo: 'texto', texto: 'Recibí tu mensaje: ' + $json.body.mensaje.texto }) }}",
+        "options": {}
+      },
+      "id": "a1f0c001-0000-4000-8000-000000000004",
+      "name": "Responder por WhatsApp",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [680, -100],
+      "notes": "Credencial Header Auth → Name: Authorization · Value: Bearer cbr_live_…  Aquí va tu lógica (IA, reglas, tu CRM) antes de responder."
+    }
+  ],
+  "connections": {
+    "Mensaje de Cadabra": { "main": [[{ "node": "Calcular firma", "type": "main", "index": 0 }]] },
+    "Calcular firma": { "main": [[{ "node": "¿Firma OK y es un mensaje?", "type": "main", "index": 0 }]] },
+    "¿Firma OK y es un mensaje?": { "main": [[{ "node": "Responder por WhatsApp", "type": "main", "index": 0 }], []] }
+  },
+  "settings": { "executionOrder": "v1" },
+  "pinData": {}
+}

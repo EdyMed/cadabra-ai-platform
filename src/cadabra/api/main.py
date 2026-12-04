@@ -10,19 +10,22 @@ from redis.exceptions import RedisError
 from cadabra.administration import lineas
 from cadabra.core.config import get_settings
 from cadabra.core.logging import configurar_logs
+from cadabra.developers import api as developers
 from cadabra.messaging import gateway
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-    from cadabra.workers.broker import broker
+    from cadabra.workers.broker import broker, broker_webhooks
 
     settings = get_settings()
     app.state.redis = Redis.from_url(settings.redis_url.get_secret_value())
     await broker.startup()
+    await broker_webhooks.startup()
     try:
         yield
     finally:
+        await broker_webhooks.shutdown()
         await broker.shutdown()
         await app.state.redis.aclose()
 
@@ -32,6 +35,7 @@ def create_app() -> FastAPI:
     app = FastAPI(title="Cadabra AI Platform", version="0.1.0", lifespan=lifespan)
     app.include_router(gateway.router)
     app.include_router(lineas.router)
+    app.include_router(developers.router)
 
     @app.get("/healthz", tags=["operación"])
     async def healthz() -> dict[str, object]:
