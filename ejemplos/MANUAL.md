@@ -439,4 +439,4 @@ Disparador (formulario / tu CRM: "nuevo cliente")
 
 ---
 
-¿Dudas o quieres que revisemos tu integración? Escríbenos por WhatsApp a Cadabra.
+¿Dudas o quieres que revisemos tu integración? **Escríbenos al +56 9 9564 9108 o a contacto@cadabra.cl.**
