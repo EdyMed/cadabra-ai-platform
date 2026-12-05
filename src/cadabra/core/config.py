@@ -25,6 +25,7 @@ class Settings(BaseSettings):
     # Alta de líneas (POST /v1/lineas, lo llama el panel tras el Embedded Signup). Sin clave, el endpoint no opera.
     admin_clave: SecretStr = SecretStr("")         # encabezado X-Cadabra-Admin
     url_publica: str = "https://plataforma.appcadabra.cl"   # a dónde apunta el webhook propio de cada línea
+    url_panel: str = "https://agente.appcadabra.cl/crm"     # enlaces /conectar/<token> para clientes de developers
     motor_lineas_nuevas: Literal["codigo", "n8n", "webhook"] = "codigo"
 
     # Developers (motor 'webhook', API keys, webhooks salientes)

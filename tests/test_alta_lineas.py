@@ -50,6 +50,11 @@ def entorno():
         app.dependency_overrides[get_settings] = lambda: ajustes
         app.dependency_overrides[lineas.get_registro] = lambda: registro
         app.dependency_overrides[lineas.get_webhook_meta] = lambda: meta
+        meta.avisos = []
+
+        async def avisar(empresa, pnid, evento):
+            meta.avisos.append((empresa, pnid, evento))
+        app.dependency_overrides[lineas.get_avisador] = lambda: avisar
         if worker:
             fakeredis.FakeRedis(server=servidor).set(lineas.LATIDO, json.dumps({"modo_ensayo": ensayo}))
         return TestClient(app), registro, meta
@@ -145,3 +150,25 @@ def test_cambiar_motor_de_una_linea(entorno):
               headers={"X-Cadabra-Admin": CLAVE}).json()
     assert r["motor"] == "n8n" and meta.quitadas == [pnid]
     assert c.put(f"/v1/lineas/{pnid}/motor", json={"empresa": 4, "motor": "webhook"}).status_code == 401
+
+
+CLIENTE = {"id": "c-1", "id_externo": "acme-123", "nombre": "Acme", "numero": "+56 9 1234 5678"}
+
+
+def test_cliente_de_developer_conectado_genera_aviso(entorno):
+    c, _, meta = entorno()
+    r = _post(c, {**ALTA, "motor": "webhook", "cliente": CLIENTE}).json()
+    assert r["motor"] == "webhook"
+    [(empresa, pnid, ev)] = meta.avisos
+    assert (empresa, pnid, ev["evento"]) == (ALTA["empresa"], ALTA["phone_number_id"], "cliente.conectado")
+    assert ev["cliente"] == {"id": "c-1", "id_externo": "acme-123", "nombre": "Acme"}
+    assert ev["linea"] == {"phone_number_id": ALTA["phone_number_id"], "numero": "+56 9 1234 5678"}
+
+
+def test_sin_aviso_si_la_linea_no_quedo_en_webhook(entorno):
+    c, _, meta = entorno(meta_falla=True)
+    assert _post(c, {**ALTA, "motor": "webhook", "cliente": CLIENTE}).json()["motor"] == "n8n"
+    assert meta.avisos == []
+    c, _, meta = entorno()
+    _post(c, {**ALTA, "motor": "webhook"})   # sin cliente registrado: tampoco
+    assert meta.avisos == []

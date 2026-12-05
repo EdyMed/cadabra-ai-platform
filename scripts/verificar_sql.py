@@ -13,6 +13,7 @@ from cadabra.administration import lineas
 from cadabra.agents import contexto
 from cadabra.conversations import entrada, puntaje, turno
 from cadabra.core.config import get_settings
+from cadabra.developers import clientes as dev_clientes
 from cadabra.developers import entregas as dev_entregas
 from cadabra.developers import llaves as dev_llaves
 from cadabra.developers import mensajes as dev_mensajes
@@ -36,6 +37,11 @@ CONSULTAS = {
     "dev_destino_guardar": dev_entregas.SQL_GUARDAR, "dev_destino_rotar": dev_entregas.SQL_ROTAR,
     "dev_entrega": dev_entregas.SQL_ENTREGA, "dev_destino_ok": dev_entregas.SQL_OK,
     "dev_destino_falla": dev_entregas.SQL_FALLA, "dev_entregas_listar": dev_entregas.SQL_LISTAR,
+    "dev_destino_para_entrega": dev_entregas.SQL_PARA_ENTREGA, "dev_destino_guardar_cuenta": dev_entregas.SQL_GUARDAR_CUENTA,
+    "dev_cliente_crear": dev_clientes.SQL_CREAR, "dev_cliente_por_externo": dev_clientes.SQL_POR_EXTERNO,
+    "dev_cliente_obtener": dev_clientes.SQL_OBTENER, "dev_clientes_listar": dev_clientes.SQL_LISTAR,
+    "dev_cliente_anular_enlaces": dev_clientes.SQL_ANULAR_ENLACES, "dev_cliente_enlace": dev_clientes.SQL_ENLACE,
+    "dev_nombre_empresa": dev_clientes.SQL_NOMBRE_EMPRESA,
     "dev_linea_tenant": dev_mensajes.SQL_LINEA_DEL_TENANT, "dev_lineas": dev_mensajes.SQL_LINEAS,
     "dev_ultimo_entrante": dev_mensajes.SQL_ULTIMO_ENTRANTE, "dev_conversacion": dev_mensajes.SQL_CONVERSACION,
     "dev_mensaje": dev_mensajes.SQL_MENSAJE, "dev_estado": dev_mensajes.SQL_ESTADO,

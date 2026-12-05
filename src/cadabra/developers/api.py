@@ -8,6 +8,11 @@ Con API key (Authorization: Bearer cbr_live_… / cbr_test_…):
   POST /v1/lineas/{pnid}/webhook/rotar-secreto    nuevo secreto de firma (el anterior deja de valer)
   POST /v1/lineas/{pnid}/webhook/prueba           manda un evento de prueba firmado, sin reintentos
   GET  /v1/webhook/entregas                       log de las últimas entregas
+  GET|PUT /v1/webhook                             webhook de la CUENTA: recibe lo de los números sin URL propia
+  POST /v1/webhook/rotar-secreto | /prueba          y el aviso cliente.conectado
+  POST /v1/clientes                               crea un cliente (con tu id_externo; repetirlo no duplica)
+  GET  /v1/clientes[?id_externo=] · /{id}          clientes con su número y estado (pendiente/conectado)
+  POST /v1/clientes/{id}/enlace                   enlace para que ese cliente conecte su WhatsApp (7 días, 1 uso)
 
 Solo Cadabra (X-Cadabra-Admin):
   POST /v1/admin/api-keys                         crea una llave para una empresa (se muestra una sola vez)
@@ -15,6 +20,7 @@ Solo Cadabra (X-Cadabra-Admin):
 Toda consulta corre con el tenant de la llave (RLS); además cada SQL filtra por tenant explícitamente.
 """
 import logging
+import re
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
@@ -22,7 +28,7 @@ from pydantic import BaseModel, Field
 
 from cadabra.administration.lineas import autorizar
 from cadabra.core.config import Settings, get_settings
-from cadabra.developers import entregas
+from cadabra.developers import clientes, entregas
 from cadabra.developers.eventos import evento_de_prueba
 from cadabra.developers.firma import secreto_destino
 from cadabra.developers.llaves import Llave, RepoLlaves, generar, get_repo_llaves, requiere
@@ -133,20 +139,22 @@ class ConfigWebhook(BaseModel):
 
 
 def _vista_destino(d: entregas.Destino, settings: Settings) -> dict[str, Any]:
-    return {"phone_number_id": d.phone_number_id, "url": d.url, "activo": d.activo, "eventos": list(d.eventos),
+    return {"phone_number_id": d.phone_number_id, "cuenta": d.phone_number_id is None, "url": d.url, "activo": d.activo, "eventos": list(d.eventos),
             "secreto": secreto_destino(settings.firma_maestra.get_secret_value(), d.id, d.version_secreto)}
 
 
 # Lógica de webhooks por tenant: la usan las rutas con API key (el developer) y las de administración (el panel,
 # que pasa la empresa de la sesión del usuario).
 
-def _sin_destino() -> HTTPException:
-    return _error(404, "webhook_no_configurado", "Esta línea aún no tiene URL de webhook")
+def _sin_destino(pnid: str | None) -> HTTPException:
+    return _error(404, "webhook_no_configurado",
+                  "La cuenta aún no tiene URL de webhook" if pnid is None else "Esta línea aún no tiene URL de webhook")
 
 
-async def _webhook_guardar(tenant: int, pnid: str, url: str, settings: Settings, repo: RepoMensajes,
+# pnid None = el webhook de la cuenta.
+async def _webhook_guardar(tenant: int, pnid: str | None, url: str, settings: Settings, repo: RepoMensajes,
                            destinos: entregas.RepoDestinos) -> dict[str, Any]:
-    if await repo.motor_linea(tenant, pnid) is None:
+    if pnid is not None and await repo.motor_linea(tenant, pnid) is None:
         raise _error(404, "linea_no_encontrada", "Esa línea no existe o no pertenece a tu empresa")
     problema = await entregas.problema_url(url)
     if problema:
@@ -154,24 +162,25 @@ async def _webhook_guardar(tenant: int, pnid: str, url: str, settings: Settings,
     return _vista_destino(await destinos.guardar(tenant, pnid, url), settings)
 
 
-async def _webhook_rotar(tenant: int, pnid: str, settings: Settings,
+async def _webhook_rotar(tenant: int, pnid: str | None, settings: Settings,
                          destinos: entregas.RepoDestinos) -> dict[str, Any]:
     d = await destinos.rotar(tenant, pnid)
     if d is None:
-        raise _sin_destino()
+        raise _sin_destino(pnid)
     return _vista_destino(d, settings)
 
 
-async def _webhook_probar(tenant: int, pnid: str, settings: Settings,
+async def _webhook_probar(tenant: int, pnid: str | None, settings: Settings,
                           destinos: entregas.RepoDestinos) -> dict[str, Any]:
     async def sin_reintentos(_espera: float, _trabajo: dict[str, Any]) -> None:
         return None
 
-    r = await entregas.entregar(tenant, pnid, evento_de_prueba(pnid), 1, destinos,
+    r = await entregas.entregar(tenant, pnid, evento_de_prueba(pnid or ""), 1, destinos,
                                 settings.firma_maestra.get_secret_value(), settings.webhook_timeout_segundos,
                                 settings.webhook_max_fallas, sin_reintentos)
     if r is None:
-        raise _error(404, "webhook_no_configurado", "Esta línea no tiene una URL de webhook activa")
+        raise _error(404, "webhook_no_configurado",
+                     "No hay una URL de webhook activa" + ("" if pnid is None else " para esta línea ni para la cuenta"))
     return {"ok": r.ok, "http_status": r.status, "ms": r.ms, "error": r.error}
 
 
@@ -216,6 +225,119 @@ async def listar_entregas(
     linea: Annotated[str | None, Query(description="phone_number_id: solo las entregas de esa línea")] = None,
 ) -> dict[str, Any]:
     return {"entregas": await destinos.listar(llave.tenant_id, limite, linea)}
+
+
+# Webhook de la CUENTA: una URL y un secreto para todos los números que no tengan URL propia, más el aviso
+# cliente.conectado. Es lo práctico cuando un developer conecta muchos clientes.
+
+@router.get("/webhook")
+async def ver_webhook_cuenta(
+    llave: Annotated[Llave, Depends(requiere("webhooks:manage"))],
+    settings: Annotated[Settings, Depends(get_settings)],
+    destinos: Annotated[entregas.RepoDestinos, Depends(get_repo_destinos)],
+) -> dict[str, Any]:
+    d = await destinos.obtener(llave.tenant_id, None)
+    return {"webhook": _vista_destino(d, settings) if d else None}
+
+
+@router.put("/webhook")
+async def configurar_webhook_cuenta(
+    cfg: ConfigWebhook,
+    llave: Annotated[Llave, Depends(requiere("webhooks:manage"))],
+    settings: Annotated[Settings, Depends(get_settings)],
+    repo: Annotated[RepoMensajes, Depends(get_repo_mensajes)],
+    destinos: Annotated[entregas.RepoDestinos, Depends(get_repo_destinos)],
+) -> dict[str, Any]:
+    """URL de tu sistema para TODOS tus números (los que no tengan una propia) y el secreto de firma."""
+    return await _webhook_guardar(llave.tenant_id, None, cfg.url, settings, repo, destinos)
+
+
+@router.post("/webhook/rotar-secreto")
+async def rotar_secreto_cuenta(
+    llave: Annotated[Llave, Depends(requiere("webhooks:manage"))],
+    settings: Annotated[Settings, Depends(get_settings)],
+    destinos: Annotated[entregas.RepoDestinos, Depends(get_repo_destinos)],
+) -> dict[str, Any]:
+    return await _webhook_rotar(llave.tenant_id, None, settings, destinos)
+
+
+@router.post("/webhook/prueba")
+async def probar_webhook_cuenta(
+    llave: Annotated[Llave, Depends(requiere("webhooks:manage"))],
+    settings: Annotated[Settings, Depends(get_settings)],
+    destinos: Annotated[entregas.RepoDestinos, Depends(get_repo_destinos)],
+) -> dict[str, Any]:
+    return await _webhook_probar(llave.tenant_id, None, settings, destinos)
+
+
+# ── Clientes del developer (developers/clientes.py) ─────────────────────────────────────────────────────────
+
+UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+
+
+class NuevoCliente(BaseModel):
+    nombre: str = Field(min_length=1, max_length=80)
+    id_externo: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_.:@-]{1,100}$",
+                                   description="El ID de este cliente en tu sistema")
+
+
+def _no_existe_cliente() -> HTTPException:
+    return _error(404, "cliente_no_encontrado", "Ese cliente no existe o no es de tu empresa")
+
+
+@router.post("/clientes")
+async def crear_cliente(
+    nuevo: NuevoCliente, response: Response,
+    llave: Annotated[Llave, Depends(requiere("clientes:manage"))],
+    repo: Annotated[clientes.RepoClientes, Depends(clientes.get_repo_clientes)],
+) -> dict[str, Any]:
+    """Crea un cliente. Con un id_externo que ya existe devuelve ese mismo cliente (no lo duplica)."""
+    cliente, creado = await repo.crear(llave.tenant_id, nuevo.nombre.strip(), nuevo.id_externo)
+    response.status_code = 201 if creado else 200
+    return {"cliente": cliente, "creado": creado}
+
+
+@router.get("/clientes")
+async def listar_clientes(
+    llave: Annotated[Llave, Depends(requiere("clientes:manage"))],
+    repo: Annotated[clientes.RepoClientes, Depends(clientes.get_repo_clientes)],
+    id_externo: Annotated[str | None, Query(max_length=100)] = None,
+    limite: Annotated[int, Query(ge=1, le=500)] = 100,
+) -> dict[str, Any]:
+    return {"clientes": await repo.listar(llave.tenant_id, id_externo, limite)}
+
+
+@router.get("/clientes/{cliente_id}")
+async def ver_cliente(
+    cliente_id: str,
+    llave: Annotated[Llave, Depends(requiere("clientes:manage"))],
+    repo: Annotated[clientes.RepoClientes, Depends(clientes.get_repo_clientes)],
+) -> dict[str, Any]:
+    cliente = await repo.obtener(llave.tenant_id, cliente_id) if UUID_RE.match(cliente_id) else None
+    if cliente is None:
+        raise _no_existe_cliente()
+    return {"cliente": cliente}
+
+
+@router.post("/clientes/{cliente_id}/enlace")
+async def enlace_cliente(
+    cliente_id: str,
+    llave: Annotated[Llave, Depends(requiere("clientes:manage"))],
+    settings: Annotated[Settings, Depends(get_settings)],
+    repo: Annotated[clientes.RepoClientes, Depends(clientes.get_repo_clientes)],
+) -> dict[str, Any]:
+    """Enlace para que el cliente conecte su WhatsApp desde su propio Facebook. Vence en 7 días y sirve una vez;
+    pedir otro anula el anterior."""
+    cliente = await repo.obtener(llave.tenant_id, cliente_id) if UUID_RE.match(cliente_id) else None
+    if cliente is None:
+        raise _no_existe_cliente()
+    if cliente["estado"] == "conectado":
+        raise _error(409, "cliente_ya_conectado", "Este cliente ya tiene su WhatsApp conectado")
+    token, hash_ = clientes.nuevo_token()
+    expira = await repo.crear_enlace(llave.tenant_id, cliente_id, hash_, cliente["nombre"])
+    log.info("enlace de cliente creado", extra={"datos": {"empresa": llave.tenant_id, "cliente": cliente_id}})
+    return {"url": f"{settings.url_panel.rstrip('/')}/conectar/{token}", "expira_en": expira.isoformat(),
+            "cliente": cliente}
 
 
 # ── Solo Cadabra ────────────────────────────────────────────────────────────────────────────────────────────
@@ -294,6 +416,47 @@ async def admin_probar_webhook(
     destinos: Annotated[entregas.RepoDestinos, Depends(get_repo_destinos)],
 ) -> dict[str, Any]:
     return await _webhook_probar(empresa, pnid, settings, destinos)
+
+
+# Webhook de la cuenta, operado desde el panel.
+
+@router.get("/admin/empresas/{empresa}/webhook", dependencies=[Depends(autorizar)], tags=["administración"])
+async def admin_ver_webhook_cuenta(
+    empresa: int,
+    settings: Annotated[Settings, Depends(get_settings)],
+    destinos: Annotated[entregas.RepoDestinos, Depends(get_repo_destinos)],
+) -> dict[str, Any]:
+    d = await destinos.obtener(empresa, None)
+    return {"webhook": _vista_destino(d, settings) if d else None}
+
+
+@router.put("/admin/empresas/{empresa}/webhook", dependencies=[Depends(autorizar)], tags=["administración"])
+async def admin_configurar_webhook_cuenta(
+    empresa: int, cfg: ConfigWebhook,
+    settings: Annotated[Settings, Depends(get_settings)],
+    repo: Annotated[RepoMensajes, Depends(get_repo_mensajes)],
+    destinos: Annotated[entregas.RepoDestinos, Depends(get_repo_destinos)],
+) -> dict[str, Any]:
+    return await _webhook_guardar(empresa, None, cfg.url, settings, repo, destinos)
+
+
+@router.post("/admin/empresas/{empresa}/webhook/rotar-secreto", dependencies=[Depends(autorizar)],
+             tags=["administración"])
+async def admin_rotar_secreto_cuenta(
+    empresa: int,
+    settings: Annotated[Settings, Depends(get_settings)],
+    destinos: Annotated[entregas.RepoDestinos, Depends(get_repo_destinos)],
+) -> dict[str, Any]:
+    return await _webhook_rotar(empresa, None, settings, destinos)
+
+
+@router.post("/admin/empresas/{empresa}/webhook/prueba", dependencies=[Depends(autorizar)], tags=["administración"])
+async def admin_probar_webhook_cuenta(
+    empresa: int,
+    settings: Annotated[Settings, Depends(get_settings)],
+    destinos: Annotated[entregas.RepoDestinos, Depends(get_repo_destinos)],
+) -> dict[str, Any]:
+    return await _webhook_probar(empresa, None, settings, destinos)
 
 
 @router.get("/admin/empresas/{empresa}/webhook/entregas", dependencies=[Depends(autorizar)], tags=["administración"])

@@ -1,5 +1,7 @@
 """Developers: firma, eventos, API keys, /v1/messages, medios, entregas con reintentos y no-regresión de la entrada."""
+import hashlib
 import json
+import re
 import time
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
@@ -13,7 +15,7 @@ from fastapi.testclient import TestClient
 from cadabra.api import main
 from cadabra.conversations import entrada
 from cadabra.core.config import Settings, get_settings
-from cadabra.developers import api, entregas, firma, llaves, mensajes
+from cadabra.developers import api, clientes, entregas, firma, llaves, mensajes
 from cadabra.developers.eventos import evento_de_prueba, eventos_para_developer
 
 MAESTRA = "maestra-de-prueba"
@@ -110,22 +112,29 @@ class MensajesFalsos:
 
 
 class DestinosFalsos:
+    """Destinos por (empresa, línea); línea None = el webhook de la cuenta."""
     def __init__(self, activo=True, url="https://dev.example.com/hook"):
-        self.destino = entregas.Destino("dest-1", 4, PN, url, 1, entregas_tipos(), activo)
+        self.tabla = {(4, PN): entregas.Destino("dest-1", 4, PN, url, 1, entregas_tipos(), activo)}
         self.registros, self.fallas = [], 0
 
     async def obtener(self, tenant_id, pnid):
-        return self.destino if self.destino and tenant_id == self.destino.tenant_id and pnid == PN else None
+        return self.tabla.get((tenant_id, pnid))
+
+    async def para_entrega(self, tenant_id, pnid):
+        return self.tabla.get((tenant_id, pnid)) or self.tabla.get((tenant_id, None))
 
     async def guardar(self, tenant_id, pnid, url):
-        self.destino = entregas.Destino("dest-1", tenant_id, pnid, url, 1, entregas_tipos(), True)
-        return self.destino
+        id_ = "dest-1" if pnid == PN else f"dest-{pnid or 'cuenta'}"
+        self.tabla[(tenant_id, pnid)] = entregas.Destino(id_, tenant_id, pnid, url, 1, entregas_tipos(), True)
+        return self.tabla[(tenant_id, pnid)]
 
     async def rotar(self, tenant_id, pnid):
-        d = self.destino
-        self.destino = entregas.Destino(d.id, d.tenant_id, d.phone_number_id, d.url, d.version_secreto + 1,
-                                        d.eventos, d.activo)
-        return self.destino
+        d = self.tabla.get((tenant_id, pnid))
+        if d is None:
+            return None
+        self.tabla[(tenant_id, pnid)] = entregas.Destino(d.id, d.tenant_id, d.phone_number_id, d.url,
+                                                         d.version_secreto + 1, d.eventos, d.activo)
+        return self.tabla[(tenant_id, pnid)]
 
     async def registrar(self, destino, evento, intento, estado, status, ms, error):
         self.registros.append((intento, estado, status))
@@ -141,8 +150,38 @@ class DestinosFalsos:
         return [{"intento": i, "estado": e} for i, e, _ in self.registros][:limite]
 
 
+class ClientesFalsos:
+    """Clientes por empresa; filtra por empresa como el SQL real."""
+    def __init__(self):
+        self.tabla, self.enlaces, self.n = {}, [], 0
+
+    def _vista(self, c):
+        return {**c, "estado": "conectado" if c.get("linea") else "pendiente"}
+
+    async def crear(self, tenant_id, nombre, id_externo):
+        for c in self.tabla.values():
+            if c["empresa"] == tenant_id and id_externo and c["id_externo"] == id_externo:
+                return self._vista(c), False
+        self.n += 1
+        id_ = f"00000000-0000-0000-0000-{self.n:012d}"
+        self.tabla[id_] = {"id": id_, "empresa": tenant_id, "nombre": nombre, "id_externo": id_externo, "linea": None}
+        return self._vista(self.tabla[id_]), True
+
+    async def obtener(self, tenant_id, id_):
+        c = self.tabla.get(id_)
+        return self._vista(c) if c and c["empresa"] == tenant_id else None
+
+    async def listar(self, tenant_id, id_externo, limite):
+        return [self._vista(c) for c in self.tabla.values()
+                if c["empresa"] == tenant_id and (id_externo is None or c["id_externo"] == id_externo)][:limite]
+
+    async def crear_enlace(self, tenant_id, id_, hash_, nombre_cliente):
+        self.enlaces.append((tenant_id, id_, hash_, nombre_cliente))
+        return datetime.now(UTC) + timedelta(days=7)
+
+
 def entregas_tipos():
-    return ("mensaje.recibido", "mensaje.estado", "mensaje.enviado_desde_app")
+    return ("mensaje.recibido", "mensaje.estado", "mensaje.enviado_desde_app", "cliente.conectado")
 
 
 class WhatsAppFalso:
@@ -170,6 +209,7 @@ def entorno(monkeypatch):
         app.state.redis = fakeredis.FakeAsyncRedis(server=servidor)
         ajustes = Settings(admin_clave="adm", firma_maestra=MAESTRA, limite_api_minuto=limite, meta_token="tok")
         estado = SimpleNamespace(llaves=LlavesFalsas(), msj=MensajesFalsos(), destinos=DestinosFalsos(),
+                                 cli=ClientesFalsos(),
                                  clientes=[], redis=fakeredis.FakeRedis(server=servidor))
 
         def crear(simular):
@@ -182,6 +222,7 @@ def entorno(monkeypatch):
         app.dependency_overrides[mensajes.get_repo_mensajes] = lambda: estado.msj
         app.dependency_overrides[api.get_repo_destinos] = lambda: estado.destinos
         app.dependency_overrides[api.get_cliente_whatsapp] = lambda: crear
+        app.dependency_overrides[clientes.get_repo_clientes] = lambda: estado.cli
 
         async def bajar(media_id):
             from cadabra.messaging.media import Archivo
@@ -442,6 +483,35 @@ async def test_linea_del_agente_no_se_entrega_a_developers(monkeypatch):
     assert entregados == []
 
 
+async def test_avisos_repetidos_de_meta_se_entregan_una_vez(monkeypatch):
+    monkeypatch.setattr(entrada, "sesion_sin_tenant", _sesion_falsa({PN: "webhook"}))
+    entregados, registrados = [], []
+
+    async def entregar(t, p, ev):
+        entregados.append(ev["estado"]["estado"])
+
+    async def registrar(t, p, ev):
+        registrados.append(ev["evento"])
+    dep = entrada.Dependencias(buzon=None, redis=fakeredis.FakeAsyncRedis(), settings=Settings(modo_ensayo=True),
+                               whatsapp=None, n8n=None, agendar_turno=None, leer_medio=None,
+                               entregar_a_developer=entregar, registrar_developer=registrar)
+
+    def estado(s):
+        return _evento_meta(statuses=[{"id": "wamid.X", "status": s, "recipient_id": "569"}])
+    for s in ("sent", "delivered", "delivered", "read", "delivered"):   # lo que manda Meta en coexistencia
+        await entrada.procesar_evento(estado(s), dep)
+    assert entregados == ["sent", "delivered", "read"]
+    assert len(registrados) == 3
+
+
+async def test_si_redis_falla_el_aviso_se_entrega_igual():
+    class RedisCaido:
+        async def set(self, *a, **k):
+            raise entrada.RedisError("caído")
+    assert await entrada.primera_vez(RedisCaido(), PN, "evt_1") is True
+    assert await entrada.primera_vez(None, PN, "evt_1") is True
+
+
 # ── Administración desde el panel (X-Cadabra-Admin + empresa de la sesión) ─────────────────────────────────────
 
 ADM = {"X-Cadabra-Admin": "adm"}
@@ -474,3 +544,67 @@ def test_admin_webhook_por_empresa(entorno, monkeypatch):
     monkeypatch.setattr(entregas, "enviar", enviar)
     assert c.post(f"/v1/admin/empresas/4/lineas/{PN}/webhook/prueba", headers=ADM).json()["ok"] is True
     assert c.get("/v1/admin/empresas/4/webhook/entregas", headers=ADM).json()["entregas"][0]["estado"] == "ok"
+
+
+
+# ── Clientes por API y webhook de la cuenta ──────────────────────────────────────────────────────────────────
+
+def test_crear_cliente_es_idempotente_por_id_externo(entorno):
+    c, _ = entorno()
+    r = c.post("/v1/clientes", json={"nombre": "Acme", "id_externo": "acme-123"}, headers=_auth())
+    assert r.status_code == 201 and r.json()["creado"] is True
+    cliente = r.json()["cliente"]
+    assert (cliente["nombre"], cliente["id_externo"], cliente["estado"]) == ("Acme", "acme-123", "pendiente")
+    r = c.post("/v1/clientes", json={"nombre": "Acme SpA", "id_externo": "acme-123"}, headers=_auth())
+    assert r.status_code == 200 and r.json()["cliente"]["id"] == cliente["id"]   # no duplica
+    assert c.get("/v1/clientes", params={"id_externo": "acme-123"}, headers=_auth()).json()["clientes"] == [cliente]
+    assert c.get(f"/v1/clientes/{cliente['id']}", headers=_auth()).json()["cliente"] == cliente
+
+
+def test_clientes_validan_permiso_datos_y_empresa(entorno):
+    c, estado = entorno()
+    assert c.post("/v1/clientes", json={"nombre": "Acme"}, headers=_auth(LLAVE_SOLO_MEDIA)).status_code == 403
+    assert c.post("/v1/clientes", json={"nombre": "", "id_externo": "x"}, headers=_auth()).status_code == 422
+    assert c.post("/v1/clientes", json={"nombre": "A", "id_externo": "con espacio"}, headers=_auth()).status_code == 422
+    assert c.get("/v1/clientes/no-es-uuid", headers=_auth()).status_code == 404
+    estado.cli.tabla["X"] = {"id": "X", "empresa": 9, "nombre": "Ajeno", "id_externo": None, "linea": None}
+    assert c.get("/v1/clientes", headers=_auth()).json()["clientes"] == []   # no ve clientes de otra empresa
+
+
+def test_enlace_para_que_el_cliente_conecte_su_whatsapp(entorno):
+    c, estado = entorno()
+    id_ = c.post("/v1/clientes", json={"nombre": "Acme"}, headers=_auth()).json()["cliente"]["id"]
+    r = c.post(f"/v1/clientes/{id_}/enlace", headers=_auth())
+    assert r.status_code == 200
+    url = r.json()["url"]
+    assert url.startswith("https://agente.appcadabra.cl/crm/conectar/")
+    token = url.rsplit("/", 1)[1]
+    [(tenant, cliente_id, hash_, nombre)] = estado.cli.enlaces
+    assert (tenant, cliente_id, nombre) == (4, id_, "Acme")
+    assert hash_ == hashlib.sha256(token.encode()).hexdigest()   # se guarda solo el hash
+    assert re.fullmatch(r"[A-Za-z0-9_-]{20,64}", token)          # el formato que acepta la página del panel
+    estado.cli.tabla[id_]["linea"] = {"phone_number_id": PN, "numero": "+56 9"}
+    assert c.post(f"/v1/clientes/{id_}/enlace", headers=_auth()).status_code == 409
+    assert c.post("/v1/clientes/00000000-0000-0000-0000-000000000999/enlace", headers=_auth()).status_code == 404
+
+
+def test_webhook_de_la_cuenta(entorno):
+    c, _ = entorno()
+    assert c.get("/v1/webhook", headers=_auth()).json()["webhook"] is None
+    w = c.put("/v1/webhook", json={"url": "https://cuenta.example.com/h"}, headers=_auth()).json()
+    assert w["cuenta"] is True and w["phone_number_id"] is None and w["secreto"].startswith("whsec_")
+    assert w["secreto"] != c.post("/v1/webhook/rotar-secreto", headers=_auth()).json()["secreto"]
+    assert c.get("/v1/admin/empresas/4/webhook", headers=ADM).json()["webhook"]["url"] == "https://cuenta.example.com/h"
+    assert c.get("/v1/admin/empresas/9/webhook", headers=ADM).json()["webhook"] is None
+
+
+async def test_linea_sin_url_propia_usa_el_webhook_de_la_cuenta(monkeypatch):
+    monkeypatch.setattr(entregas, "problema_url", url_ok)
+    repo, pedidos = DestinosFalsos(), []
+    await repo.guardar(4, None, "https://cuenta.example.com/h")
+
+    async def nada(*a):
+        return None
+    for pnid in (PN_OTRO_CLIENTE, PN):
+        await entregas.entregar(4, pnid, evento_de_prueba(pnid), 1, repo, MAESTRA, 5, 20, nada, _http(200, pedidos))
+    assert [str(p.url) for p in pedidos] == ["https://cuenta.example.com/h", "https://dev.example.com/hook"]

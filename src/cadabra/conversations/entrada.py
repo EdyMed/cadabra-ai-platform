@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from redis.asyncio import Redis
+from redis.exceptions import RedisError
 from sqlalchemy import text
 
 from cadabra.conversations import multimedia, tope
@@ -112,6 +113,22 @@ SQL_CONTROL = text("""
 """)
 
 
+VISTO_TTL = 48 * 3600   # Meta repite avisos (en coexistencia, "delivered" llega ~3 veces por mensaje)
+
+
+async def primera_vez(redis: Redis | None, pnid: str, evento_id: str) -> bool:
+    """True si este aviso aún no se entregó al developer. El evento_id es estable (mismo mensaje + mismo estado
+    = mismo id), así que un repetido de Meta se descarta. Si Redis falla, se entrega igual: mejor un duplicado
+    que perder un aviso."""
+    if redis is None or not evento_id:
+        return True
+    try:
+        return bool(await redis.set(f"plat:dev:visto:{pnid}:{evento_id}", "1", nx=True, ex=VISTO_TTL))
+    except RedisError:
+        log.warning("no se pudo deduplicar el aviso al developer", extra={"datos": {"pnid": pnid}})
+        return True
+
+
 async def lineas_webhook(evento: dict[str, Any], dep: Dependencias) -> set[str]:
     """Entrega al sistema del developer lo que traiga el evento para líneas 'webhook'. Devuelve esos números."""
     pares = eventos_para_developer(evento)
@@ -126,6 +143,8 @@ async def lineas_webhook(evento: dict[str, Any], dep: Dependencias) -> set[str]:
         if pnid not in webhook:
             continue
         tenant = lineas[pnid].tenant_id
+        if not await primera_vez(dep.redis, pnid, ev.get("evento_id", "")):
+            continue   # aviso repetido por Meta: ya se registró y entregó
         if ev["evento"] == "mensaje.recibido":
             await registrar_media(dep.redis, tenant, ev["mensaje"]["media_id"])
         if dep.registrar_developer:

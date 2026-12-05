@@ -11,6 +11,9 @@ POST /v1/lineas  (encabezado X-Cadabra-Admin = CADABRA_ADMIN_CLAVE)
      usuario del sistema no tiene acceso a la WABA del cliente) la línea queda en 'n8n', que sigue respondiendo,
      y se devuelve el motivo en `aviso`. Nunca deja una línea sin quien responda.
 
+Plan Developer: si el panel manda "cliente" (el cliente del developer que acaba de conectar su número) y la línea
+quedó en 'webhook', se encola el aviso cliente.conectado al webhook de la cuenta del developer.
+
 Coexistencia no necesita nada especial: los ecos del dueño, el historial y los contactos llegan a la plataforma
 y conversations/entrada.py los reenvía al workflow de coexistencia de n8n (que pausa el bot cuando el dueño
 contesta desde su celular).
@@ -18,7 +21,8 @@ contesta desde su celular).
 import hmac
 import json
 import logging
-from typing import Annotated, Literal, Protocol
+from collections.abc import Awaitable, Callable
+from typing import Annotated, Any, Literal, Protocol
 
 import httpx
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
@@ -58,11 +62,19 @@ SQL_MOTOR = text("""
 Motor = Literal["codigo", "n8n", "webhook"]
 
 
+class ClienteConectado(BaseModel):     # plan Developer: de quién es el número (public.developer_clientes)
+    id: str = Field(min_length=1, max_length=64)
+    id_externo: str | None = Field(default=None, max_length=100)
+    nombre: str = Field(min_length=1, max_length=200)
+    numero: str | None = Field(default=None, max_length=40)
+
+
 class AltaLinea(BaseModel):
     empresa: int = Field(gt=0)
     phone_number_id: str = Field(pattern=r"^\d{5,30}$")
     nombre_empresa: str = Field(min_length=1, max_length=200)
     motor: Motor | None = None          # None = CADABRA_MOTOR_LINEAS_NUEVAS
+    cliente: ClienteConectado | None = None
 
 
 class ResultadoAlta(BaseModel):
@@ -126,6 +138,16 @@ def get_registro() -> Registro:
     return RegistroSql()
 
 
+Avisador = Callable[[int, str, dict[str, Any]], Awaitable[None]]   # (empresa, pnid, evento) → a la cola de webhooks
+
+
+def get_avisador() -> Avisador:
+    async def avisar(empresa: int, pnid: str, evento: dict[str, Any]) -> None:
+        from cadabra.workers.tareas_webhooks import entregar  # la API ya inicia broker_webhooks (api/main.py)
+        await entregar.kiq(empresa, pnid, evento)
+    return avisar
+
+
 def get_webhook_meta(settings: Annotated[Settings, Depends(get_settings)]) -> WebhookMeta:
     return WebhookMetaGraph(settings.meta_token.get_secret_value())
 
@@ -168,6 +190,7 @@ async def alta_linea(
     settings: Annotated[Settings, Depends(get_settings)],
     registro: Annotated[Registro, Depends(get_registro)],
     meta: Annotated[WebhookMeta, Depends(get_webhook_meta)],
+    avisar: Annotated[Avisador, Depends(get_avisador)],
 ) -> ResultadoAlta:
     """Registra la línea de una empresa y, si va al motor de código, le pone su webhook propio en Meta."""
     pedido: Motor = alta.motor or settings.motor_lineas_nuevas
@@ -195,6 +218,13 @@ async def alta_linea(
 
     log.info("alta de línea", extra={"datos": {"empresa": alta.empresa, "pnid": alta.phone_number_id,
                                                "pedido": pedido, "motor": motor, "aviso": aviso}})
+    if motor == "webhook" and alta.cliente is not None:
+        from cadabra.developers.eventos import evento_cliente_conectado
+        try:
+            await avisar(alta.empresa, alta.phone_number_id, evento_cliente_conectado(
+                alta.cliente.model_dump(), alta.phone_number_id, alta.cliente.numero or ""))
+        except Exception:
+            log.exception("no se pudo encolar cliente.conectado")
     return ResultadoAlta(empresa=alta.empresa, phone_number_id=alta.phone_number_id, motor=motor,
                          webhook="plataforma" if motor != "n8n" else "n8n", aviso=aviso)
 

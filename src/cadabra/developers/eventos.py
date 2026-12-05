@@ -8,13 +8,14 @@ Formato (igual para todos los lenguajes; la página Desarrolladores de la landin
    "meta_original": {…}}                       ← el "value" de Meta, por si necesitan algo más
 
 Eventos: mensaje.recibido · mensaje.estado (sent/delivered/read/failed) · mensaje.enviado_desde_app (eco de la app
-WhatsApp Business del dueño, coexistencia). Funciones puras: sin base ni red.
+WhatsApp Business del dueño, coexistencia) · cliente.conectado (un cliente del developer terminó de conectar su
+WhatsApp; trae "cliente": {id, id_externo, nombre} y la línea nueva). Funciones puras: sin base ni red.
 """
 import hashlib
 from datetime import UTC, datetime
 from typing import Any
 
-TIPOS = ("mensaje.recibido", "mensaje.estado", "mensaje.enviado_desde_app")
+TIPOS = ("mensaje.recibido", "mensaje.estado", "mensaje.enviado_desde_app", "cliente.conectado")
 TIPOS_CON_MEDIO = ("image", "audio", "video", "document", "sticker")
 
 
@@ -94,6 +95,14 @@ def eventos_para_developer(evento: dict[str, Any]) -> list[tuple[str, dict[str, 
                         "contacto": {"telefono": str(m.get("to") or ""), "nombre": ""},
                         "mensaje": _mensaje(m), "meta_original": valor}))
     return salida
+
+
+def evento_cliente_conectado(cliente: dict[str, Any], pnid: str, numero: str = "") -> dict[str, Any]:
+    """Aviso al sistema del developer: su cliente terminó de conectar su WhatsApp (va al webhook de la cuenta)."""
+    return {"evento": "cliente.conectado", "evento_id": _id_evento("cliente", str(cliente.get("id")), pnid),
+            "fecha": _ahora(), "linea": {"phone_number_id": pnid, "numero": numero},
+            "cliente": {"id": cliente.get("id"), "id_externo": cliente.get("id_externo"),
+                        "nombre": cliente.get("nombre")}}
 
 
 def evento_de_prueba(pnid: str, numero: str = "") -> dict[str, Any]:

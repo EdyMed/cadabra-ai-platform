@@ -5,6 +5,7 @@ Los mismos que muestra la página Desarrolladores de la landing (agente.appcadab
 
 | Archivo | Qué hace |
 |---|---|
+| `MANUAL.md` | **Manual de la Plataforma** para developers: recorrido completo (llave → webhook de la cuenta → clientes → enlace → mensajes), eventos, firma, errores, costos y el ejemplo probado en n8n |
 | `curl.sh` | Ping de la llave + envío de un texto |
 | `python/webhook.py` | Flask: verifica la firma y responde por `/v1/messages` |
 | `node/webhook.js` | Express: ídem (usa `express.raw` para firmar sobre el cuerpo exacto) |

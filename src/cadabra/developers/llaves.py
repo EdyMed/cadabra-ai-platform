@@ -22,7 +22,7 @@ from cadabra.core.config import Settings, get_settings
 from cadabra.db.session import sesion_sin_tenant, sesion_tenant
 
 Modo = Literal["live", "test"]
-SCOPES = ("messages:send", "media:read", "webhooks:manage")
+SCOPES = ("messages:send", "media:read", "webhooks:manage", "clientes:manage")
 
 
 @dataclass(frozen=True)

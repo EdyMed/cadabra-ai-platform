@@ -1,6 +1,7 @@
 """Entrega de eventos al sistema del developer: destino, firma, POST, registro y reintentos.
 
-- Un destino por línea (platform.webhook_destinos). Solo https y solo direcciones públicas (anti-SSRF): se revisa
+- Destinos (platform.webhook_destinos): uno por línea y, opcional, uno de la CUENTA (phone_number_id NULL) que
+  recibe los eventos de los números sin URL propia y el aviso cliente.conectado. Solo https y solo direcciones públicas (anti-SSRF): se revisa
   al guardarlo y antes de cada entrega (el DNS puede cambiar).
 - Cualquier 2xx = entregado. Si no: reintentos a los 30 s, 2 min, 10 min, 1 h y 6 h; después queda 'fallido'.
   Los reintentos esperan en un ZSET de Redis (plat:webhook:reintentos) y los despacha el worker de webhooks.
@@ -34,7 +35,7 @@ ZSET_REINTENTOS = "plat:webhook:reintentos"
 class Destino:
     id: str
     tenant_id: int
-    phone_number_id: str
+    phone_number_id: str | None   # None = webhook de la cuenta
     url: str
     version_secreto: int
     eventos: tuple[str, ...]
@@ -66,9 +67,19 @@ async def problema_url(url: str) -> str | None:
 
 # ── Base de datos (reemplazable en las pruebas) ─────────────────────────────────────────────────────────────
 
+# :pnid NULL = el destino de la cuenta.
 SQL_OBTENER = text("""
     select id, tenant_id, phone_number_id, url, version_secreto, eventos, activo
-    from platform.webhook_destinos where phone_number_id = :pnid and tenant_id = :tenant
+    from platform.webhook_destinos
+    where tenant_id = :tenant and phone_number_id is not distinct from cast(:pnid as text)
+""")
+# Para entregar: el de la línea si tiene; si no, el de la cuenta.
+SQL_PARA_ENTREGA = text("""
+    select id, tenant_id, phone_number_id, url, version_secreto, eventos, activo
+    from platform.webhook_destinos
+    where tenant_id = :tenant and (phone_number_id = cast(:pnid as text) or phone_number_id is null)
+    order by phone_number_id is null
+    limit 1
 """)
 SQL_GUARDAR = text("""
     insert into platform.webhook_destinos (tenant_id, phone_number_id, url)
@@ -77,9 +88,15 @@ SQL_GUARDAR = text("""
       set url = excluded.url, activo = true, fallas_seguidas = 0, actualizado_en = now()
     returning id, tenant_id, phone_number_id, url, version_secreto, eventos, activo
 """)
+SQL_GUARDAR_CUENTA = text("""
+    insert into platform.webhook_destinos (tenant_id, phone_number_id, url) values (:tenant, null, :url)
+    on conflict (tenant_id) where phone_number_id is null do update
+      set url = excluded.url, activo = true, fallas_seguidas = 0, actualizado_en = now()
+    returning id, tenant_id, phone_number_id, url, version_secreto, eventos, activo
+""")
 SQL_ROTAR = text("""
     update platform.webhook_destinos set version_secreto = version_secreto + 1, actualizado_en = now()
-    where phone_number_id = :pnid and tenant_id = :tenant
+    where tenant_id = :tenant and phone_number_id is not distinct from cast(:pnid as text)
     returning id, tenant_id, phone_number_id, url, version_secreto, eventos, activo
 """)
 SQL_ENTREGA = text("""
@@ -96,10 +113,15 @@ SQL_FALLA = text("""
     where id = cast(:destino as uuid)
     returning activo
 """)
+# La línea de una entrega: la del destino o, si fue por el webhook de la cuenta, la que trae el evento.
 SQL_LISTAR = text("""
-    select d.phone_number_id, e.evento_id, e.tipo, e.intento, e.estado, e.http_status, e.ms, e.error, e.creado_en
+    select coalesce(d.phone_number_id, e.payload->'linea'->>'phone_number_id') as phone_number_id,
+           d.phone_number_id is null as por_cuenta,
+           e.evento_id, e.tipo, e.intento, e.estado, e.http_status, e.ms, e.error, e.creado_en
     from platform.webhook_entregas e join platform.webhook_destinos d on d.id = e.destino_id
-    where e.tenant_id = :tenant and (cast(:pnid as text) is null or d.phone_number_id = cast(:pnid as text))
+    where e.tenant_id = :tenant
+      and (cast(:pnid as text) is null
+           or coalesce(d.phone_number_id, e.payload->'linea'->>'phone_number_id') = cast(:pnid as text))
     order by e.creado_en desc limit :limite
 """)
 
@@ -110,9 +132,11 @@ def _destino(fila: Any) -> Destino:
 
 
 class RepoDestinos(Protocol):
-    async def obtener(self, tenant_id: int, pnid: str) -> Destino | None: ...
-    async def guardar(self, tenant_id: int, pnid: str, url: str) -> Destino: ...
-    async def rotar(self, tenant_id: int, pnid: str) -> Destino | None: ...
+    # pnid None = el webhook de la cuenta
+    async def obtener(self, tenant_id: int, pnid: str | None) -> Destino | None: ...
+    async def para_entrega(self, tenant_id: int, pnid: str | None) -> Destino | None: ...
+    async def guardar(self, tenant_id: int, pnid: str | None, url: str) -> Destino: ...
+    async def rotar(self, tenant_id: int, pnid: str | None) -> Destino | None: ...
     async def registrar(self, destino: Destino, evento: dict[str, Any], intento: int, estado: str,
                         status: int | None, ms: int, error: str | None) -> None: ...
     async def marcar_ok(self, destino: Destino) -> None: ...
@@ -121,16 +145,23 @@ class RepoDestinos(Protocol):
 
 
 class RepoDestinosSql:
-    async def obtener(self, tenant_id: int, pnid: str) -> Destino | None:
+    async def obtener(self, tenant_id: int, pnid: str | None) -> Destino | None:
         async with sesion_tenant(tenant_id) as s:
             fila = (await s.execute(SQL_OBTENER, {"pnid": pnid, "tenant": tenant_id})).first()
         return _destino(fila) if fila else None
 
-    async def guardar(self, tenant_id: int, pnid: str, url: str) -> Destino:
+    async def para_entrega(self, tenant_id: int, pnid: str | None) -> Destino | None:
         async with sesion_tenant(tenant_id) as s:
+            fila = (await s.execute(SQL_PARA_ENTREGA, {"pnid": pnid, "tenant": tenant_id})).first()
+        return _destino(fila) if fila else None
+
+    async def guardar(self, tenant_id: int, pnid: str | None, url: str) -> Destino:
+        async with sesion_tenant(tenant_id) as s:
+            if pnid is None:
+                return _destino((await s.execute(SQL_GUARDAR_CUENTA, {"tenant": tenant_id, "url": url})).one())
             return _destino((await s.execute(SQL_GUARDAR, {"tenant": tenant_id, "pnid": pnid, "url": url})).one())
 
-    async def rotar(self, tenant_id: int, pnid: str) -> Destino | None:
+    async def rotar(self, tenant_id: int, pnid: str | None) -> Destino | None:
         async with sesion_tenant(tenant_id) as s:
             fila = (await s.execute(SQL_ROTAR, {"pnid": pnid, "tenant": tenant_id})).first()
         return _destino(fila) if fila else None
@@ -200,11 +231,12 @@ async def enviar(destino: Destino, evento: dict[str, Any], maestra: str, timeout
 Programador = Callable[[float, dict[str, Any]], Awaitable[None]]   # (espera en s, trabajo) → agenda un reintento
 
 
-async def entregar(tenant_id: int, pnid: str, evento: dict[str, Any], intento: int, repo: RepoDestinos,
+async def entregar(tenant_id: int, pnid: str | None, evento: dict[str, Any], intento: int, repo: RepoDestinos,
                    maestra: str, timeout: float, max_fallas: int, programar: Programador,
                    http: httpx.AsyncClient | None = None) -> Resultado | None:
-    """Intenta entregar un evento. None si la línea no tiene destino activo o no quiere ese tipo de evento."""
-    destino = await repo.obtener(tenant_id, pnid)
+    """Intenta entregar un evento al destino de la línea o, si no tiene, al de la cuenta. None si no hay destino
+    activo o ese destino no quiere ese tipo de evento."""
+    destino = await repo.para_entrega(tenant_id, pnid)
     if destino is None or not destino.activo or evento["evento"] not in destino.eventos:
         log.info("evento sin destino activo", extra={"datos": {"pnid": pnid, "evento": evento["evento"]}})
         return None
