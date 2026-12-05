@@ -48,7 +48,7 @@ usando n8n como sistema del developer.
 - **Una sola dirección para todos tus clientes** (el "webhook de la cuenta"). Cada aviso trae el número y el cliente al
   que corresponde, así tu sistema sabe de quién es cada conversación.
 - Si algún cliente necesita ir a otro sistema, puedes darle una **dirección propia** a ese número.
-- Todo queda también en el **panel de Cadabra** (Conversaciones, Plantillas y Plataforma), útil para revisar.
+- Todo queda también en el **panel de Cadabra** (Conversaciones, Plantillas y Desarrolladores), útil para revisar.
 
 ---
 
@@ -66,7 +66,7 @@ Dirección de la API: **`https://plataforma.appcadabra.cl`**
 
 ## 3. Paso 1 — Tu llave de acceso
 
-1. Entra al panel → **Plataforma** → **Llaves de acceso** → **Crear llave**.
+1. Entra al panel → **Desarrolladores** → **Llaves de acceso** → **Crear llave**.
 2. Copia la llave (`cbr_live_…`). **Se muestra una sola vez.** Guárdala como una contraseña.
 3. En cada llamada a la API, envíala en el encabezado:
 
@@ -110,7 +110,7 @@ Tu sistema necesita una dirección https que acepte un `POST` con JSON y respond
 
 ## 5. Paso 3 — Registra esa dirección en Cadabra
 
-**Opción A — desde el panel (sin código):** Plataforma → **Tu sistema (webhook de la cuenta)** → pega la dirección →
+**Opción A — desde el panel (sin código):** Desarrolladores → **Tu sistema (webhook de la cuenta)** → pega la dirección →
 **Guardar**. Verás el **secreto de firma** (`whsec_…`): cópialo, lo usarás para verificar que los avisos vienen de
 Cadabra (sección 11). Luego presiona **Enviar prueba**: en *Últimas entregas* debe aparecer una fila en verde.
 
@@ -172,7 +172,7 @@ curl -s "https://plataforma.appcadabra.cl/v1/clientes?id_externo=crm-00042" -H "
 curl -s "https://plataforma.appcadabra.cl/v1/clientes/3f1c…-uuid"         -H "Authorization: Bearer cbr_live_..."
 ```
 
-> **Sin código:** en el panel → Plataforma, escribe el nombre del cliente y presiona **Crear enlace de
+> **Sin código:** en el panel → Desarrolladores, escribe el nombre del cliente y presiona **Crear enlace de
 > invitación**. Hace lo mismo que los pasos 4 y 5 juntos (sin `id_externo`).
 
 ---
@@ -413,7 +413,7 @@ Al abrirla, la página muestra *"Cliente Prueba API"* invitado por el nombre de 
 **7) Aviso de prueba** — `POST /v1/webhook/prueba` → `{"ok": true, "http_status": 200}`; en n8n aparece la ejecución
 con el JSON de ejemplo (`"prueba": true`).
 
-**8) Registro de entregas** — `GET /v1/webhook/entregas` → `mensaje.recibido · ok · 200`. En el panel, *Plataforma
+**8) Registro de entregas** — `GET /v1/webhook/entregas` → `mensaje.recibido · ok · 200`. En el panel, *Desarrolladores
 → Tu sistema (webhook de la cuenta) → Últimas entregas* muestra la misma fila en verde.
 
 **Para que tu flujo quede productivo en n8n**, sobre ese receptor agrega:
