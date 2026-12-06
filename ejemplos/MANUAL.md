@@ -80,7 +80,8 @@ En n8n créala una vez como credencial **Header Auth**: *Name* = `Authorization`
 
 ```bash
 curl -s https://plataforma.appcadabra.cl/v1/ping -H "Authorization: Bearer cbr_live_..."
-# → {"ok": true, "empresa": 4, "modo": "live", "permisos": [...], "lineas": [...]}
+# → {"ok": true, "empresa": 4, "modo": "live", "permisos": [...], "lineas": [...],
+#    "cuenta": {"estado": "prueba", "dias_restantes": 14, "max_lineas": 1, ...}}
 ```
 
 > Si la llave queda expuesta (la pegaste en un chat, en un repositorio público…), anúlala en el panel y crea otra.
@@ -344,12 +345,15 @@ Los errores vienen como `{"detail": {"error": "codigo", "mensaje": "explicación
 | Código HTTP | `error` | Qué significa / qué hacer |
 |---|---|---|
 | 401 | `llave_invalida` | Falta la llave, está mal copiada o fue anulada |
+| 402 | `prueba_vencida` | Tu prueba gratis terminó: actívala con Cadabra (sección 14) |
+| 402 | `limite_prueba` | Usaste los 1.000 mensajes de la prueba: ya no envías, pero sigues recibiendo (sección 14) |
 | 403 | — | La llave no tiene permiso para esa acción |
 | 404 | `linea_no_encontrada` | Ese `phone_number_id` no es de tu cuenta |
 | 404 | `cliente_no_encontrado` | Ese cliente no existe o no es tuyo |
 | 404 | `webhook_no_configurado` | Aún no registras tu dirección (paso 3) |
 | 409 | `linea_no_conectada` | El número está desconectado; tu cliente debe reconectarlo |
 | 409 | `cliente_ya_conectado` | Ese cliente ya conectó; no necesita enlace |
+| 409 | `limite_numeros` | Ya tienes los números que permite tu plan (la prueba gratis incluye 1) |
 | 422 | `fuera_de_ventana` | Pasaron más de 24 h desde el último mensaje del contacto: usa una **plantilla** |
 | 422 | `url_invalida` | La dirección debe ser https y pública |
 | 429 | — | Demasiados envíos seguidos; espera unos segundos |
@@ -364,6 +368,13 @@ Los errores vienen como `{"detail": {"error": "codigo", "mensaje": "explicación
 - **Meta cobra en la cuenta de tu cliente** (el dueño del número), según sus tarifas. Cadabra no agrega recargo.
 - **Plan Developer (Cadabra), por número conectado, más IVA:** Inicio (1–4 números) $14.990 · Agencia (5–19) $11.990 ·
   Volumen (20+) $8.990. Incluye 5.000 mensajes enviados por número al mes. El consumo de cada número se ve en el panel.
+- **Prueba gratis de 14 días con 1 número y 1.000 mensajes enviados:** todo funciona igual que en el plan pagado.
+  Los días y los mensajes que te quedan se ven en el panel (Desarrolladores) y en `GET /v1/ping` (campo `cuenta`:
+  `enviados_prueba` de `mensajes_prueba`). Al llegar a 1.000 enviados, la API responde `402 limite_prueba`: ya no
+  envías, pero los mensajes que te escriben te siguen llegando. Las llaves de modo prueba (`cbr_test_`) no cuentan. Al terminar, la cuenta queda **pausada** hasta
+  que actives el plan: tu sistema deja de recibir avisos y la API responde `402 prueba_vencida`, pero no se pierde
+  nada (conversaciones, clientes y configuración quedan guardados). Lo que Meta cobra por los mensajes se paga
+  igual en la cuenta de tu cliente, también durante la prueba.
 
 ---
 

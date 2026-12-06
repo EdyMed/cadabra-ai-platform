@@ -15,7 +15,7 @@ from fastapi.testclient import TestClient
 from cadabra.api import main
 from cadabra.conversations import entrada
 from cadabra.core.config import Settings, get_settings
-from cadabra.developers import api, clientes, entregas, firma, llaves, mensajes
+from cadabra.developers import api, clientes, cuenta, entregas, firma, llaves, mensajes
 from cadabra.developers.eventos import evento_de_prueba, eventos_para_developer
 
 MAESTRA = "maestra-de-prueba"
@@ -150,6 +150,19 @@ class DestinosFalsos:
         return [{"intento": i, "estado": e} for i, e, _ in self.registros][:limite]
 
 
+class CuentasFalsas:
+    """Estado de la cuenta (prueba gratis) por empresa; sin fila = cuenta activa."""
+    def __init__(self):
+        self.tabla = {}
+
+    async def obtener(self, tenant_id):
+        return self.tabla.get(tenant_id, cuenta.Cuenta())
+
+    async def guardar(self, tenant_id, nombre, prueba_hasta, max_lineas):
+        previa = self.tabla.get(tenant_id, cuenta.Cuenta())
+        self.tabla[tenant_id] = cuenta.Cuenta(prueba_hasta, max_lineas, previa.lineas, previa.enviados_prueba)
+
+
 class ClientesFalsos:
     """Clientes por empresa; filtra por empresa como el SQL real."""
     def __init__(self):
@@ -209,7 +222,7 @@ def entorno(monkeypatch):
         app.state.redis = fakeredis.FakeAsyncRedis(server=servidor)
         ajustes = Settings(admin_clave="adm", firma_maestra=MAESTRA, limite_api_minuto=limite, meta_token="tok")
         estado = SimpleNamespace(llaves=LlavesFalsas(), msj=MensajesFalsos(), destinos=DestinosFalsos(),
-                                 cli=ClientesFalsos(),
+                                 cli=ClientesFalsos(), cuentas=CuentasFalsas(),
                                  clientes=[], redis=fakeredis.FakeRedis(server=servidor))
 
         def crear(simular):
@@ -223,6 +236,7 @@ def entorno(monkeypatch):
         app.dependency_overrides[api.get_repo_destinos] = lambda: estado.destinos
         app.dependency_overrides[api.get_cliente_whatsapp] = lambda: crear
         app.dependency_overrides[clientes.get_repo_clientes] = lambda: estado.cli
+        app.dependency_overrides[cuenta.get_repo_cuenta] = lambda: estado.cuentas
 
         async def bajar(media_id):
             from cadabra.messaging.media import Archivo
@@ -608,3 +622,64 @@ async def test_linea_sin_url_propia_usa_el_webhook_de_la_cuenta(monkeypatch):
     for pnid in (PN_OTRO_CLIENTE, PN):
         await entregas.entregar(4, pnid, evento_de_prueba(pnid), 1, repo, MAESTRA, 5, 20, nada, _http(200, pedidos))
     assert [str(p.url) for p in pedidos] == ["https://cuenta.example.com/h", "https://dev.example.com/hook"]
+
+
+# ── Prueba gratis (14 días, 1 número) ───────────────────────────────────────────────────────────────────────────
+
+def test_cuenta_estados_y_dias_restantes():
+    ahora = datetime(2026, 12, 5, 12, tzinfo=UTC)
+    assert cuenta.vista(cuenta.Cuenta(), ahora)["estado"] == "activa"
+    v = cuenta.vista(cuenta.Cuenta(cuenta.fin_de_prueba(ahora), 1, 0), ahora)
+    assert (v["estado"], v["dias_restantes"], v["puede_conectar"]) == ("prueba", 14, True)
+    lleno = cuenta.Cuenta(ahora + timedelta(hours=3), 1, 1)
+    assert cuenta.vista(lleno, ahora)["dias_restantes"] == 1 and not lleno.puede_conectar(ahora)
+    vencida = cuenta.Cuenta(ahora - timedelta(seconds=1), 1, 0)
+    assert vencida.estado(ahora) == "vencida" and not vencida.puede_conectar(ahora)
+
+
+def test_admin_inicia_y_termina_la_prueba(entorno):
+    c, _ = entorno()
+    assert c.put("/v1/admin/empresas/4/cuenta", json={"prueba": True}).status_code == 401   # sin clave admin
+    r = c.put("/v1/admin/empresas/4/cuenta", json={"prueba": True, "nombre": "Dev"}, headers=ADM).json()["cuenta"]
+    assert (r["estado"], r["dias_restantes"], r["max_lineas"]) == ("prueba", 14, 1)
+    assert c.get("/v1/ping", headers=_auth()).json()["cuenta"]["estado"] == "prueba"
+    r = c.put("/v1/admin/empresas/4/cuenta", json={"prueba": False}, headers=ADM).json()["cuenta"]
+    assert (r["estado"], r["max_lineas"]) == ("activa", None)
+
+
+def test_prueba_vencida_bloquea_envios_clientes_y_enlaces(entorno):
+    c, estado = entorno()
+    id_ = c.post("/v1/clientes", json={"nombre": "Acme"}, headers=_auth()).json()["cliente"]["id"]
+    estado.cuentas.tabla[4] = cuenta.Cuenta(datetime.now(UTC) - timedelta(minutes=1), 1, 0)
+    for r in (c.post("/v1/messages", json=TEXTO, headers=_auth()),
+              c.post("/v1/clientes", json={"nombre": "Otro"}, headers=_auth()),
+              c.post(f"/v1/clientes/{id_}/enlace", headers=_auth())):
+        assert r.status_code == 402 and r.json()["detail"]["error"] == "prueba_vencida"
+    assert estado.clientes == []                                   # no llegó a llamar a WhatsApp
+    assert c.get("/v1/ping", headers=_auth()).json()["cuenta"]["estado"] == "vencida"   # el ping sigue respondiendo
+
+
+def test_prueba_con_un_numero_no_da_enlace_para_un_segundo(entorno):
+    c, estado = entorno()
+    id_ = c.post("/v1/clientes", json={"nombre": "Segundo"}, headers=_auth()).json()["cliente"]["id"]
+    estado.cuentas.tabla[4] = cuenta.Cuenta(datetime.now(UTC) + timedelta(days=10), 1, 1)
+    r = c.post(f"/v1/clientes/{id_}/enlace", headers=_auth())
+    assert r.status_code == 409 and r.json()["detail"]["error"] == "limite_numeros"
+    estado.cuentas.tabla[4] = cuenta.Cuenta(datetime.now(UTC) + timedelta(days=10), 1, 0)
+    assert c.post(f"/v1/clientes/{id_}/enlace", headers=_auth()).status_code == 200
+
+
+def test_prueba_con_1000_enviados_no_envia_mas_pero_la_llave_test_si(entorno):
+    c, estado = entorno()
+    hasta = datetime.now(UTC) + timedelta(days=10)
+    estado.cuentas.tabla[4] = cuenta.Cuenta(hasta, 1, 1, cuenta.MENSAJES_PRUEBA - 1)
+    assert c.post("/v1/messages", json=TEXTO, headers=_auth()).status_code == 200          # el 1.000 aún pasa
+    estado.cuentas.tabla[4] = cuenta.Cuenta(hasta, 1, 1, cuenta.MENSAJES_PRUEBA)
+    r = c.post("/v1/messages", json=TEXTO, headers=_auth())
+    assert r.status_code == 402 and r.json()["detail"]["error"] == "limite_prueba"
+    assert c.post("/v1/messages", json=TEXTO, headers=_auth(LLAVE_TEST)).status_code == 200  # simulado: no cuenta
+    v = c.get("/v1/ping", headers=_auth()).json()["cuenta"]
+    assert (v["mensajes_prueba"], v["enviados_prueba"]) == (cuenta.MENSAJES_PRUEBA, cuenta.MENSAJES_PRUEBA)
+    estado.cuentas.tabla[4] = cuenta.Cuenta(None, None, 1, 5000)                          # cuenta activa: sin tope
+    assert c.post("/v1/messages", json=TEXTO, headers=_auth()).status_code == 200
+    assert c.get("/v1/ping", headers=_auth()).json()["cuenta"]["mensajes_prueba"] is None

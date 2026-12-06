@@ -14,6 +14,10 @@ Con API key (Authorization: Bearer cbr_live_… / cbr_test_…):
   GET  /v1/clientes[?id_externo=] · /{id}          clientes con su número y estado (pendiente/conectado)
   POST /v1/clientes/{id}/enlace                   enlace para que ese cliente conecte su WhatsApp (7 días, 1 uso)
 
+Prueba gratis (14 días, 1 número; ver cuenta.py): /v1/ping informa "cuenta"; con la prueba vencida, /v1/messages,
+/v1/clientes y el enlace responden 402 prueba_vencida, y no se entregan avisos. Con 1.000 enviados en la prueba,
+/v1/messages responde 402 limite_prueba (las llaves de modo test no cuentan ni se bloquean).
+
 Solo Cadabra (X-Cadabra-Admin):
   POST /v1/admin/api-keys                         crea una llave para una empresa (se muestra una sola vez)
 
@@ -28,7 +32,7 @@ from pydantic import BaseModel, Field
 
 from cadabra.administration.lineas import autorizar
 from cadabra.core.config import Settings, get_settings
-from cadabra.developers import clientes, entregas
+from cadabra.developers import clientes, cuenta, entregas
 from cadabra.developers.eventos import evento_de_prueba
 from cadabra.developers.firma import secreto_destino
 from cadabra.developers.llaves import Llave, RepoLlaves, generar, get_repo_llaves, requiere
@@ -79,14 +83,24 @@ async def _linea_webhook(repo: RepoMensajes, llave: Llave, pnid: str) -> None:
                      "La línea aún no está conectada a tu sistema; pídele a Cadabra que la active en modo developer")
 
 
+async def _cuenta_vigente(repo: cuenta.RepoCuenta, tenant_id: int) -> cuenta.Cuenta:
+    c = await repo.obtener(tenant_id)
+    if c.vencida():
+        raise _error(402, "prueba_vencida",
+                     "Tu prueba gratis terminó. Escríbenos al +56 9 9564 9108 o a contacto@cadabra.cl para activar tu plan")
+    return c
+
+
 # ── Endpoints con API key ───────────────────────────────────────────────────────────────────────────────────
 
 @router.get("/ping")
 async def ping(llave: Annotated[Llave, Depends(requiere())],
-               repo: Annotated[RepoMensajes, Depends(get_repo_mensajes)]) -> dict[str, Any]:
-    """Prueba de conexión: si responde, la llave funciona."""
+               repo: Annotated[RepoMensajes, Depends(get_repo_mensajes)],
+               repo_cuenta: Annotated[cuenta.RepoCuenta, Depends(cuenta.get_repo_cuenta)]) -> dict[str, Any]:
+    """Prueba de conexión: si responde, la llave funciona. "cuenta" dice si está activa, en prueba o vencida."""
     return {"ok": True, "empresa": llave.tenant_id, "modo": llave.modo, "permisos": list(llave.scopes),
-            "lineas": await repo.lineas(llave.tenant_id)}
+            "lineas": await repo.lineas(llave.tenant_id),
+            "cuenta": cuenta.vista(await repo_cuenta.obtener(llave.tenant_id))}
 
 
 @router.post("/messages")
@@ -95,14 +109,20 @@ async def enviar_mensaje(
     llave: Annotated[Llave, Depends(requiere("messages:send"))],
     repo: Annotated[RepoMensajes, Depends(get_repo_mensajes)],
     crear_cliente: Annotated[Any, Depends(get_cliente_whatsapp)],
+    repo_cuenta: Annotated[cuenta.RepoCuenta, Depends(cuenta.get_repo_cuenta)],
 ) -> dict[str, Any]:
     """Envía un mensaje por WhatsApp. Fuera de las 24 h desde el último mensaje del cliente, solo plantillas."""
+    c = await _cuenta_vigente(repo_cuenta, llave.tenant_id)
     await _linea_webhook(repo, llave, mensaje.linea)
     if mensaje.tipo != "plantilla" and not dentro_de_ventana(await repo.ultimo_entrante(llave.tenant_id, mensaje.linea, mensaje.para)):
         raise _error(422, "fuera_de_ventana",
                      "Pasaron más de 24 h desde el último mensaje de este cliente (o nunca escribió): "
                      "WhatsApp solo permite enviarle una plantilla aprobada")
     simulado = llave.modo == "test"
+    if not simulado and c.sin_mensajes_de_prueba():
+        raise _error(402, "limite_prueba",
+                     f"Usaste los {cuenta.MENSAJES_PRUEBA} mensajes de la prueba gratis. Escríbenos al +56 9 9564 9108 "
+                     "o a contacto@cadabra.cl para activar tu plan. Los mensajes que te escriban te siguen llegando")
     status, datos = await crear_cliente(simulado).enviar_y_responder(mensaje.linea, cuerpo_meta(mensaje))
     if status >= 400:
         e = datos.get("error") or {}
@@ -290,8 +310,10 @@ async def crear_cliente(
     nuevo: NuevoCliente, response: Response,
     llave: Annotated[Llave, Depends(requiere("clientes:manage"))],
     repo: Annotated[clientes.RepoClientes, Depends(clientes.get_repo_clientes)],
+    repo_cuenta: Annotated[cuenta.RepoCuenta, Depends(cuenta.get_repo_cuenta)],
 ) -> dict[str, Any]:
     """Crea un cliente. Con un id_externo que ya existe devuelve ese mismo cliente (no lo duplica)."""
+    await _cuenta_vigente(repo_cuenta, llave.tenant_id)
     cliente, creado = await repo.crear(llave.tenant_id, nuevo.nombre.strip(), nuevo.id_externo)
     response.status_code = 201 if creado else 200
     return {"cliente": cliente, "creado": creado}
@@ -325,14 +347,20 @@ async def enlace_cliente(
     llave: Annotated[Llave, Depends(requiere("clientes:manage"))],
     settings: Annotated[Settings, Depends(get_settings)],
     repo: Annotated[clientes.RepoClientes, Depends(clientes.get_repo_clientes)],
+    repo_cuenta: Annotated[cuenta.RepoCuenta, Depends(cuenta.get_repo_cuenta)],
 ) -> dict[str, Any]:
     """Enlace para que el cliente conecte su WhatsApp desde su propio Facebook. Vence en 7 días y sirve una vez;
     pedir otro anula el anterior."""
+    c = await _cuenta_vigente(repo_cuenta, llave.tenant_id)
     cliente = await repo.obtener(llave.tenant_id, cliente_id) if UUID_RE.match(cliente_id) else None
     if cliente is None:
         raise _no_existe_cliente()
     if cliente["estado"] == "conectado":
         raise _error(409, "cliente_ya_conectado", "Este cliente ya tiene su WhatsApp conectado")
+    if not c.puede_conectar():
+        raise _error(409, "limite_numeros",
+                     f"Tu plan permite {c.max_lineas} número(s) conectado(s) y ya los tienes. "
+                     "Escríbenos para activar tu plan y sumar más")
     token, hash_ = clientes.nuevo_token()
     expira = await repo.crear_enlace(llave.tenant_id, cliente_id, hash_, cliente["nombre"])
     log.info("enlace de cliente creado", extra={"datos": {"empresa": llave.tenant_id, "cliente": cliente_id}})
@@ -467,3 +495,29 @@ async def admin_listar_entregas(
     linea: Annotated[str | None, Query()] = None,
 ) -> dict[str, Any]:
     return {"entregas": await destinos.listar(empresa, limite, linea)}
+
+
+# Prueba gratis del plan Developer (la inicia o termina Cadabra desde el panel, Empresas).
+
+class ConfigCuenta(BaseModel):
+    prueba: bool = Field(description="true: inicia la prueba gratis (hoy + dias); false: cuenta activa, sin prueba ni tope")
+    nombre: str = Field("", max_length=200, description="Nombre de la empresa (si aún no existe en la plataforma)")
+    dias: int = Field(cuenta.DIAS_PRUEBA, ge=1, le=90)
+    max_lineas: int | None = Field(cuenta.NUMEROS_PRUEBA, ge=1, le=1000)
+
+
+@router.get("/admin/empresas/{empresa}/cuenta", dependencies=[Depends(autorizar)], tags=["administración"])
+async def admin_ver_cuenta(
+    empresa: int, repo: Annotated[cuenta.RepoCuenta, Depends(cuenta.get_repo_cuenta)],
+) -> dict[str, Any]:
+    return {"cuenta": cuenta.vista(await repo.obtener(empresa))}
+
+
+@router.put("/admin/empresas/{empresa}/cuenta", dependencies=[Depends(autorizar)], tags=["administración"])
+async def admin_configurar_cuenta(
+    empresa: int, cfg: ConfigCuenta, repo: Annotated[cuenta.RepoCuenta, Depends(cuenta.get_repo_cuenta)],
+) -> dict[str, Any]:
+    hasta = cuenta.fin_de_prueba(dias=cfg.dias) if cfg.prueba else None
+    await repo.guardar(empresa, cfg.nombre.strip() or f"Empresa {empresa}", hasta, cfg.max_lineas if cfg.prueba else None)
+    log.info("cuenta developer", extra={"datos": {"empresa": empresa, "prueba": cfg.prueba, "hasta": str(hasta)}})
+    return {"cuenta": cuenta.vista(await repo.obtener(empresa))}

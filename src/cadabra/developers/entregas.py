@@ -78,6 +78,9 @@ SQL_PARA_ENTREGA = text("""
     select id, tenant_id, phone_number_id, url, version_secreto, eventos, activo
     from platform.webhook_destinos
     where tenant_id = :tenant and (phone_number_id = cast(:pnid as text) or phone_number_id is null)
+      -- prueba gratis vencida: no se entrega nada (migración 0007)
+      and not exists (select 1 from platform.tenants t
+                       where t.id = :tenant and t.prueba_hasta is not null and t.prueba_hasta <= now())
     order by phone_number_id is null
     limit 1
 """)
