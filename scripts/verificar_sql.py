@@ -14,6 +14,7 @@ from cadabra.agents import contexto
 from cadabra.conversations import entrada, puntaje, turno
 from cadabra.core.config import get_settings
 from cadabra.developers import clientes as dev_clientes
+from cadabra.developers import consumo as dev_consumo
 from cadabra.developers import cuenta as dev_cuenta
 from cadabra.developers import entregas as dev_entregas
 from cadabra.developers import llaves as dev_llaves
@@ -44,6 +45,9 @@ CONSULTAS = {
     "dev_cliente_anular_enlaces": dev_clientes.SQL_ANULAR_ENLACES, "dev_cliente_enlace": dev_clientes.SQL_ENLACE,
     "dev_nombre_empresa": dev_clientes.SQL_NOMBRE_EMPRESA,
     "dev_cuenta": dev_cuenta.SQL_CUENTA, "dev_cuenta_guardar": dev_cuenta.SQL_GUARDAR,
+    # Avisos de consumo (dev_consumo_enviados funciona ya; los otros 3 requieren la migración 0008)
+    "dev_consumo_enviados": dev_consumo.SQL_ENVIADOS_MES, "dev_consumo_aviso": dev_consumo.SQL_REGISTRAR_AVISO,
+    "dev_consumo_contacto": dev_consumo.SQL_CONTACTO, "dev_consumo_correo": dev_consumo.SQL_GUARDAR_CORREO,
     "dev_linea_tenant": dev_mensajes.SQL_LINEA_DEL_TENANT, "dev_lineas": dev_mensajes.SQL_LINEAS,
     "dev_ultimo_entrante": dev_mensajes.SQL_ULTIMO_ENTRANTE, "dev_conversacion": dev_mensajes.SQL_CONVERSACION,
     "dev_mensaje": dev_mensajes.SQL_MENSAJE, "dev_estado": dev_mensajes.SQL_ESTADO,

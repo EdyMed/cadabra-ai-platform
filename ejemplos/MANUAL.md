@@ -348,6 +348,7 @@ Los errores vienen como `{"detail": {"error": "codigo", "mensaje": "explicación
 | 401 | `llave_invalida` | Falta la llave, está mal copiada o fue anulada |
 | 402 | `prueba_vencida` | Tu prueba gratis terminó: actívala con Cadabra (sección 14) |
 | 402 | `limite_prueba` | Usaste los 1.000 mensajes de la prueba: ya no envías, pero sigues recibiendo (sección 14) |
+| 402 | `limite_mensajes` | Ese número ya envió los 5.000 mensajes del mes: vuelve a enviar el 1 del próximo mes o escríbenos (sección 14) |
 | 403 | — | La llave no tiene permiso para esa acción |
 | 404 | `linea_no_encontrada` | Ese `phone_number_id` no es de tu cuenta |
 | 404 | `cliente_no_encontrado` | Ese cliente no existe o no es tuyo |
@@ -369,7 +370,10 @@ Los errores vienen como `{"detail": {"error": "codigo", "mensaje": "explicación
 - **Meta cobra en la cuenta de tu cliente** (el dueño del número), según sus tarifas. Cadabra no agrega recargo.
 - **Plan Developer (Cadabra), por número conectado y por tramos, más IVA:** los números 1 al 4 pagan $14.990 cada uno,
   del 5 al 19 $11.990 y del 20 en adelante $8.990. Ejemplo: 2 números = $29.980; 7 números = 4 × $14.990 + 3 × $11.990 =
-  $95.930. Incluye 5.000 mensajes enviados por número al mes. El consumo de cada número se ve en el panel.
+  $95.930. Incluye 5.000 mensajes enviados por número al mes (mes calendario, hora de Chile). El consumo de cada número
+  se ve en el panel. Te avisamos por correo al 80 % (4.000) y al 100 %. Al llegar a 5.000, la API responde
+  `402 limite_mensajes` para ese número hasta el 1 del mes siguiente; los mensajes que le escriben te siguen llegando.
+  Solo cuenta lo que envías por la API: lo que tu cliente responde a mano desde su app de WhatsApp Business no consume.
 - **Prueba gratis de 14 días con 1 número y 1.000 mensajes enviados:** todo funciona igual que en el plan pagado.
   Los días y los mensajes que te quedan se ven en el panel (Desarrolladores) y en `GET /v1/ping` (campo `cuenta`:
   `enviados_prueba` de `mensajes_prueba`). Al llegar a 1.000 enviados, la API responde `402 limite_prueba`: ya no

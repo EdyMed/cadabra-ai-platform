@@ -15,7 +15,7 @@ from fastapi.testclient import TestClient
 from cadabra.api import main
 from cadabra.conversations import entrada
 from cadabra.core.config import Settings, get_settings
-from cadabra.developers import api, clientes, cuenta, entregas, firma, llaves, mensajes
+from cadabra.developers import api, clientes, consumo, cuenta, entregas, firma, llaves, mensajes
 from cadabra.developers.eventos import evento_de_prueba, eventos_para_developer
 
 MAESTRA = "maestra-de-prueba"
@@ -163,6 +163,30 @@ class CuentasFalsas:
         self.tabla[tenant_id] = cuenta.Cuenta(prueba_hasta, max_lineas, previa.lineas, previa.enviados_prueba)
 
 
+class ConsumoFalso:
+    """Enviados del mes por número (sin fila = 0), avisos ya dados y correos guardados."""
+    def __init__(self):
+        self.enviados = {}
+        self.avisos = set()
+        self.correos = {}
+
+    async def enviados_mes(self, tenant_id, pnid, mes):
+        return self.enviados.get((tenant_id, pnid), 0)
+
+    async def registrar_aviso(self, tenant_id, pnid, mes, nivel, enviados):
+        clave = (tenant_id, pnid, mes, nivel)
+        if clave in self.avisos:
+            return False
+        self.avisos.add(clave)
+        return True
+
+    async def contacto(self, tenant_id, pnid):
+        return consumo.Contacto("Agencia Uno", self.correos.get(tenant_id), "Ferretería Los Andes", "+56 9 1111 2222")
+
+    async def guardar_correo(self, tenant_id, correo):
+        self.correos[tenant_id] = correo
+
+
 class ClientesFalsos:
     """Clientes por empresa; filtra por empresa como el SQL real."""
     def __init__(self):
@@ -222,7 +246,7 @@ def entorno(monkeypatch):
         app.state.redis = fakeredis.FakeAsyncRedis(server=servidor)
         ajustes = Settings(admin_clave="adm", firma_maestra=MAESTRA, limite_api_minuto=limite, meta_token="tok")
         estado = SimpleNamespace(llaves=LlavesFalsas(), msj=MensajesFalsos(), destinos=DestinosFalsos(),
-                                 cli=ClientesFalsos(), cuentas=CuentasFalsas(),
+                                 cli=ClientesFalsos(), cuentas=CuentasFalsas(), consumo=ConsumoFalso(), correos=[],
                                  clientes=[], redis=fakeredis.FakeRedis(server=servidor))
 
         def crear(simular):
@@ -237,6 +261,12 @@ def entorno(monkeypatch):
         app.dependency_overrides[api.get_cliente_whatsapp] = lambda: crear
         app.dependency_overrides[clientes.get_repo_clientes] = lambda: estado.cli
         app.dependency_overrides[cuenta.get_repo_cuenta] = lambda: estado.cuentas
+        app.dependency_overrides[consumo.get_repo_consumo] = lambda: estado.consumo
+
+        async def correo(para, asunto, cuerpo):
+            estado.correos.append((para, asunto, cuerpo))
+            return True
+        app.dependency_overrides[api.get_correo] = lambda: correo
 
         async def bajar(media_id):
             from cadabra.messaging.media import Archivo
@@ -683,3 +713,65 @@ def test_prueba_con_1000_enviados_no_envia_mas_pero_la_llave_test_si(entorno):
     estado.cuentas.tabla[4] = cuenta.Cuenta(None, None, 1, 5000)                          # cuenta activa: sin tope
     assert c.post("/v1/messages", json=TEXTO, headers=_auth()).status_code == 200
     assert c.get("/v1/ping", headers=_auth()).json()["cuenta"]["mensajes_prueba"] is None
+
+
+def test_niveles_de_consumo():
+    assert consumo.nivel_alcanzado(3999) is None
+    assert consumo.nivel_alcanzado(4000) == 80 and consumo.nivel_alcanzado(4999) == 80
+    assert consumo.nivel_alcanzado(5000) == 100 and consumo.sin_mensajes(5000) and not consumo.sin_mensajes(4999)
+    assert consumo.mes_actual(datetime(2026, 12, 1, 2, 0, tzinfo=UTC)) == "2026-11"   # 23:00 del 30-11 en Chile
+
+
+def test_avisos_al_80_y_100_una_sola_vez_con_copia_a_cadabra(entorno):
+    c, estado = entorno()
+    estado.consumo.correos[4] = "dev@agencia.cl"
+    estado.consumo.enviados[(4, PN)] = 3998
+    assert c.post("/v1/messages", json=TEXTO, headers=_auth()).status_code == 200        # el 3.999: sin aviso
+    assert estado.correos == []
+    estado.consumo.enviados[(4, PN)] = 3999
+    assert c.post("/v1/messages", json=TEXTO, headers=_auth()).status_code == 200        # el 4.000: aviso 80 %
+    para = [x[0] for x in estado.correos]
+    assert para == ["dev@agencia.cl", "contacto@cadabra.cl"]
+    assert "80 %" in estado.correos[0][1] and "Ferretería Los Andes" in estado.correos[0][1]
+    estado.consumo.enviados[(4, PN)] = 4000
+    assert c.post("/v1/messages", json=TEXTO, headers=_auth()).status_code == 200        # el 4.001: no repite
+    assert len(estado.correos) == 2
+    estado.consumo.enviados[(4, PN)] = 4999
+    assert c.post("/v1/messages", json=TEXTO, headers=_auth()).status_code == 200        # el 5.000 pasa y avisa 100 %
+    assert len(estado.correos) == 4 and "5.000" in estado.correos[2][1]
+    assert "bloqueado" in estado.correos[3][2]
+
+
+def test_al_100_por_ciento_bloquea_ese_numero_hasta_el_mes_siguiente(entorno):
+    c, estado = entorno()
+    estado.consumo.enviados[(4, PN)] = consumo.MENSAJES_POR_NUMERO
+    r = c.post("/v1/messages", json=TEXTO, headers=_auth())
+    assert r.status_code == 402 and r.json()["detail"]["error"] == "limite_mensajes"
+    assert estado.msj.salientes == [] and estado.clientes == []                    # no llegó a llamar a WhatsApp
+    assert c.post("/v1/messages", json=TEXTO, headers=_auth(LLAVE_TEST)).status_code == 200   # llave test: no cuenta
+
+
+def test_sin_correo_del_developer_solo_avisa_a_cadabra(entorno):
+    c, estado = entorno()
+    estado.consumo.enviados[(4, PN)] = 3999
+    assert c.post("/v1/messages", json=TEXTO, headers=_auth()).status_code == 200
+    assert [x[0] for x in estado.correos] == ["contacto@cadabra.cl"]
+    assert "SIN CORREO" in estado.correos[0][2]
+
+
+def test_en_prueba_no_aplica_el_tope_mensual(entorno):
+    c, estado = entorno()
+    estado.cuentas.tabla[4] = cuenta.Cuenta(datetime.now(UTC) + timedelta(days=10), 1, 1, 10)
+    estado.consumo.enviados[(4, PN)] = consumo.MENSAJES_POR_NUMERO               # no se consulta en la prueba
+    assert c.post("/v1/messages", json=TEXTO, headers=_auth()).status_code == 200
+    assert estado.correos == []
+
+
+def test_admin_guarda_el_correo_de_avisos(entorno):
+    c, estado = entorno()
+    r = c.put("/v1/admin/empresas/4/cuenta", json={"prueba": False, "correo": "Dev@Agencia.cl"},
+              headers={"X-Cadabra-Admin": "adm"})
+    assert r.status_code == 200 and estado.consumo.correos[4] == "dev@agencia.cl"
+    r = c.put("/v1/admin/empresas/4/cuenta", json={"prueba": False, "correo": "no-es-correo"},
+              headers={"X-Cadabra-Admin": "adm"})
+    assert r.status_code == 422

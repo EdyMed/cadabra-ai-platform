@@ -36,6 +36,11 @@ class Settings(BaseSettings):
     # Ventana para descartar reintentos de Meta del mismo message_id.
     dedupe_ttl_segundos: int = 172_800
 
+    # Correos (avisos de consumo del plan Developer, developers/consumo.py). Mismo Resend y remitente que el panel.
+    resend_api_key: SecretStr = SecretStr("")
+    resend_from_email: str = ""
+    aviso_cadabra_email: str = "contacto@cadabra.cl"   # copia de cada aviso a Cadabra
+
     # Motor del agente
     modo_ensayo: bool = True                       # True: procesa y registra, pero NO envía ni escribe en el CRM
     debounce_segundos: float = 8.0                 # espera para agrupar mensajes seguidos (igual que n8n)

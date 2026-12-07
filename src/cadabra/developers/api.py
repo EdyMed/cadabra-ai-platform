@@ -17,6 +17,8 @@ Con API key (Authorization: Bearer cbr_live_… / cbr_test_…):
 Prueba gratis (14 días, 1 número; ver cuenta.py): /v1/ping informa "cuenta"; con la prueba vencida, /v1/messages,
 /v1/clientes y el enlace responden 402 prueba_vencida, y no se entregan avisos. Con 1.000 enviados en la prueba,
 /v1/messages responde 402 limite_prueba (las llaves de modo test no cuentan ni se bloquean).
+Cuenta pagada (ver consumo.py): 5.000 enviados por número al mes; avisos por correo al 80 % y al 100 %, y al 100 %
+/v1/messages responde 402 limite_mensajes para ese número hasta el mes siguiente (se sigue recibiendo).
 
 Solo Cadabra (X-Cadabra-Admin):
   POST /v1/admin/api-keys                         crea una llave para una empresa (se muestra una sola vez)
@@ -27,12 +29,12 @@ import logging
 import re
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
 
 from cadabra.administration.lineas import autorizar
 from cadabra.core.config import Settings, get_settings
-from cadabra.developers import clientes, cuenta, entregas
+from cadabra.developers import clientes, consumo, cuenta, entregas
 from cadabra.developers.eventos import evento_de_prueba
 from cadabra.developers.firma import secreto_destino
 from cadabra.developers.llaves import Llave, RepoLlaves, generar, get_repo_llaves, requiere
@@ -66,6 +68,10 @@ def get_cliente_whatsapp(settings: Annotated[Settings, Depends(get_settings)]): 
     def crear(simular: bool) -> ClienteWhatsApp:
         return ClienteWhatsApp(settings.meta_token.get_secret_value(), settings.meta_graph_version, ensayo=simular)
     return crear
+
+
+def get_correo(settings: Annotated[Settings, Depends(get_settings)]) -> consumo.Correo:
+    return consumo.correo_resend(settings)
 
 
 def get_descargador(settings: Annotated[Settings, Depends(get_settings)]):  # type: ignore[no-untyped-def]
@@ -110,6 +116,10 @@ async def enviar_mensaje(
     repo: Annotated[RepoMensajes, Depends(get_repo_mensajes)],
     crear_cliente: Annotated[Any, Depends(get_cliente_whatsapp)],
     repo_cuenta: Annotated[cuenta.RepoCuenta, Depends(cuenta.get_repo_cuenta)],
+    repo_consumo: Annotated[consumo.RepoConsumo, Depends(consumo.get_repo_consumo)],
+    correo: Annotated[consumo.Correo, Depends(get_correo)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    tareas: BackgroundTasks,
 ) -> dict[str, Any]:
     """Envía un mensaje por WhatsApp. Fuera de las 24 h desde el último mensaje del cliente, solo plantillas."""
     c = await _cuenta_vigente(repo_cuenta, llave.tenant_id)
@@ -123,6 +133,15 @@ async def enviar_mensaje(
         raise _error(402, "limite_prueba",
                      f"Usaste los {cuenta.MENSAJES_PRUEBA} mensajes de la prueba gratis. Escríbenos al +56 9 9564 9108 "
                      "o a contacto@cadabra.cl para activar tu plan. Los mensajes que te escriban te siguen llegando")
+    pagada = c.estado() == "activa"
+    mes, enviados = consumo.mes_actual(), 0
+    if not simulado and pagada:
+        enviados = await repo_consumo.enviados_mes(llave.tenant_id, mensaje.linea, mes)
+        if consumo.sin_mensajes(enviados):
+            raise _error(402, "limite_mensajes",
+                         f"Este número ya envió los {consumo.MENSAJES_POR_NUMERO} mensajes que incluye tu plan este mes: "
+                         "vuelve a enviar el 1 del próximo mes. Para ampliarlo, escríbenos al "
+                         f"{consumo.CONTACTO_CADABRA}. Los mensajes que te escriban te siguen llegando")
     status, datos = await crear_cliente(simulado).enviar_y_responder(mensaje.linea, cuerpo_meta(mensaje))
     if status >= 400:
         e = datos.get("error") or {}
@@ -133,6 +152,10 @@ async def enviar_mensaje(
         await repo.guardar_saliente(llave.tenant_id, mensaje.linea, mensaje.para, texto_para_historial(mensaje),
                                     mensaje.tipo, mid,
                                     "api_plantilla" if mensaje.tipo == "plantilla" else "api_mensaje")
+        nivel = consumo.nivel_alcanzado(enviados + 1) if pagada else None
+        if nivel and await repo_consumo.registrar_aviso(llave.tenant_id, mensaje.linea, mes, nivel, enviados + 1):
+            tareas.add_task(consumo.avisar, repo_consumo, correo, settings, llave.tenant_id, mensaje.linea, nivel,
+                            enviados + 1, mes)
     return {"ok": True, "mensaje_id": mid, "simulado": simulado}
 
 
@@ -504,6 +527,8 @@ class ConfigCuenta(BaseModel):
     nombre: str = Field("", max_length=200, description="Nombre de la empresa (si aún no existe en la plataforma)")
     dias: int = Field(cuenta.DIAS_PRUEBA, ge=1, le=90)
     max_lineas: int | None = Field(cuenta.NUMEROS_PRUEBA, ge=1, le=1000)
+    correo: str | None = Field(None, max_length=200, pattern=r"^[^\s@]+@[^\s@]+\.[^\s@]{2,}$",
+                               description="Correo para los avisos de consumo (80 % y 100 %); si no viene, no se cambia")
 
 
 @router.get("/admin/empresas/{empresa}/cuenta", dependencies=[Depends(autorizar)], tags=["administración"])
@@ -516,8 +541,11 @@ async def admin_ver_cuenta(
 @router.put("/admin/empresas/{empresa}/cuenta", dependencies=[Depends(autorizar)], tags=["administración"])
 async def admin_configurar_cuenta(
     empresa: int, cfg: ConfigCuenta, repo: Annotated[cuenta.RepoCuenta, Depends(cuenta.get_repo_cuenta)],
+    repo_consumo: Annotated[consumo.RepoConsumo, Depends(consumo.get_repo_consumo)],
 ) -> dict[str, Any]:
     hasta = cuenta.fin_de_prueba(dias=cfg.dias) if cfg.prueba else None
     await repo.guardar(empresa, cfg.nombre.strip() or f"Empresa {empresa}", hasta, cfg.max_lineas if cfg.prueba else None)
+    if cfg.correo:
+        await repo_consumo.guardar_correo(empresa, cfg.correo.strip().lower())
     log.info("cuenta developer", extra={"datos": {"empresa": empresa, "prueba": cfg.prueba, "hasta": str(hasta)}})
     return {"cuenta": cuenta.vista(await repo.obtener(empresa))}
