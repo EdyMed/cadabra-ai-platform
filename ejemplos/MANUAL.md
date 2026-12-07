@@ -7,7 +7,7 @@ Zapier). Los mensajes que reciben tus clientes te llegan como un aviso web (webh
 No necesitas pelear con Meta: la conexión oficial, los permisos y la seguridad los resuelve Cadabra.
 
 Este manual explica el recorrido completo con un ejemplo real, probado el 04-12-2026 contra la API en producción
-usando n8n como sistema del developer.
+usando n8n como sistema del developer, y con Python y Node (sección 17).
 
 ---
 
@@ -29,6 +29,7 @@ usando n8n como sistema del developer.
 14. [Reglas de WhatsApp y costos](#14-reglas-de-whatsapp-y-costos)
 15. [Referencia rápida de la API](#15-referencia-rápida-de-la-api)
 16. [Ejemplo completo probado (n8n)](#16-ejemplo-completo-probado-n8n)
+17. [Ejemplos en Python y Node](#17-ejemplos-en-python-y-node)
 
 ---
 
@@ -366,8 +367,9 @@ Los errores vienen como `{"detail": {"error": "codigo", "mensaje": "explicación
 - **Ventana de 24 horas:** puedes responder libremente durante 24 h desde el último mensaje del contacto. Fuera de ese
   plazo, solo con una **plantilla aprobada por Meta** (créala en el panel → Plantillas, eligiendo el número del cliente).
 - **Meta cobra en la cuenta de tu cliente** (el dueño del número), según sus tarifas. Cadabra no agrega recargo.
-- **Plan Developer (Cadabra), por número conectado, más IVA:** Inicio (1–4 números) $14.990 · Agencia (5–19) $11.990 ·
-  Volumen (20+) $8.990. Incluye 5.000 mensajes enviados por número al mes. El consumo de cada número se ve en el panel.
+- **Plan Developer (Cadabra), por número conectado y por tramos, más IVA:** los números 1 al 4 pagan $14.990 cada uno,
+  del 5 al 19 $11.990 y del 20 en adelante $8.990. Ejemplo: 2 números = $29.980; 7 números = 4 × $14.990 + 3 × $11.990 =
+  $95.930. Incluye 5.000 mensajes enviados por número al mes. El consumo de cada número se ve en el panel.
 - **Prueba gratis de 14 días con 1 número y 1.000 mensajes enviados:** todo funciona igual que en el plan pagado.
   Los días y los mensajes que te quedan se ven en el panel (Desarrolladores) y en `GET /v1/ping` (campo `cuenta`:
   `enviados_prueba` de `mensajes_prueba`). Al llegar a 1.000 enviados, la API responde `402 limite_prueba`: ya no
@@ -447,6 +449,128 @@ Disparador (formulario / tu CRM: "nuevo cliente")
        └─ HTTP Request  POST /v1/clientes/{{ $json.cliente.id }}/enlace
             └─ Enviar {{ $json.url }} al cliente (correo / WhatsApp / mostrar en tu CRM)
 ```
+
+---
+
+## 17. Ejemplos en Python y Node
+
+Todos los pasos de este manual existen también en **Python** y en **Node** (en la documentación web, cada ejemplo tiene
+pestañas *curl · Python · Node*). Fueron probados el **06-12-2026** contra la API en producción con una llave de prueba.
+Son pruebas de conexión: comprueban que tu sistema habla con Cadabra. El agente (IA, reglas, CRM) lo pones tú.
+
+**Descargas** (en agente.appcadabra.cl/plataforma/descargas/):
+
+| Archivo | Qué es |
+|---|---|
+| `webhook.py` | Bot en Python (Flask): recibe el aviso, verifica la firma y responde por la API |
+| `webhook.js` | El mismo bot en Node 18+ (Express) |
+| `cadabra-bot-base.json` | Plantilla para importar en n8n |
+
+**Los pasos en Python** (`pip install requests`). Antes, en la terminal: `export CADABRA_API_KEY="cbr_live_…"`.
+
+```python
+# Antes, en la terminal: export CADABRA_API_KEY="cbr_live_…"
+import os
+import requests
+
+API = "https://plataforma.appcadabra.cl"
+HEADERS = {"Authorization": f"Bearer {os.environ['CADABRA_API_KEY']}"}
+
+print(requests.get(f"{API}/v1/ping", headers=HEADERS).json())
+
+# Paso 4 — crear al cliente
+r = requests.post(f"{API}/v1/clientes", headers=HEADERS,
+                  json={"nombre": "Ferretería Los Andes", "id_externo": "crm-00042"})
+cliente = r.json()["cliente"]
+print(cliente["id"], cliente["estado"])
+
+# Paso 5 — pedir el enlace
+r = requests.post(f"{API}/v1/clientes/{cliente['id']}/enlace", headers=HEADERS)
+print(r.json()["url"])   # envíaselo a tu cliente
+
+# Paso 7 — responder un mensaje
+r = requests.post(f"{API}/v1/messages", headers=HEADERS, json={
+    "linea": "1234567890",
+    "para": "56987654321",
+    "tipo": "texto",
+    "texto": "¡Hola Carolina! Sí, tenemos 3 modelos.",
+})
+print(r.json())
+```
+
+En Node 18 o superior es lo mismo con `fetch` (guárdalo como `.mjs`). Por ejemplo, el paso 4:
+
+```js
+// API y HEADERS como en el paso 1
+const alta = await fetch(`${API}/v1/clientes`, {
+  method: "POST",
+  headers: HEADERS,
+  body: JSON.stringify({ nombre: "Ferretería Los Andes", id_externo: "crm-00042" }),
+});
+const { cliente } = await alta.json();
+console.log(cliente.id, cliente.estado);
+```
+
+**El bot completo en Python** (`webhook.py`). Cambia la línea del texto por tu propia lógica:
+
+```python
+"""Bot mínimo en Python: recibe los mensajes de Cadabra, verifica la firma y responde por la API.
+
+pip install flask requests
+CADABRA_API_KEY=cbr_live_... CADABRA_SECRETO=whsec_... python webhook.py
+Tu URL pública (https) debe apuntar a /cadabra, p. ej. https://mi-servidor.cl/cadabra
+"""
+import hashlib
+import hmac
+import os
+import time
+
+import requests
+from flask import Flask, abort, request
+
+API = "https://plataforma.appcadabra.cl"
+API_KEY = os.environ["CADABRA_API_KEY"]
+SECRETO = os.environ["CADABRA_SECRETO"]
+
+app = Flask(__name__)
+
+
+def firma_valida(cuerpo: bytes, timestamp: str, firma: str) -> bool:
+    if not timestamp or abs(time.time() - int(timestamp)) > 300:   # más de 5 min: posible repetición
+        return False
+    esperada = "sha256=" + hmac.new(SECRETO.encode(), f"{timestamp}.".encode() + cuerpo, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(esperada, firma or "")
+
+
+@app.post("/cadabra")
+def recibir():
+    if not firma_valida(request.get_data(), request.headers.get("X-Cadabra-Timestamp", ""),
+                        request.headers.get("X-Cadabra-Firma", "")):
+        abort(401)
+    evento = request.get_json()
+    if evento["evento"] == "mensaje.recibido" and not evento.get("prueba"):
+        texto = evento["mensaje"]["texto"]
+        requests.post(f"{API}/v1/messages", timeout=15, headers={"Authorization": f"Bearer {API_KEY}"}, json={
+            "linea": evento["linea"]["phone_number_id"],
+            "para": evento["contacto"]["telefono"],
+            "tipo": "texto",
+            "texto": f"Recibí tu mensaje: {texto}",
+        })
+    return "", 200   # responde rápido: Cadabra reintenta si no recibe un 2xx en 10 s
+
+
+if __name__ == "__main__":
+    app.run(port=8000)
+```
+
+**Cómo probarlo:**
+
+1. `pip install flask requests` y arranca el bot con tu llave y tu secreto (`CADABRA_API_KEY`, `CADABRA_SECRETO`).
+2. Publícalo con una dirección https que apunte a `/cadabra` (tu servidor, o un túnel como ngrok para probar).
+3. Registra esa dirección (Paso 3) y presiona **Enviar prueba**: el bot responde `200` y la entrega se ve en verde.
+4. Escribe al número de tu cliente: te llega *"Recibí tu mensaje: …"*.
+
+Resultados de la prueba: sin firma → `401`; firma de hace 10 minutos → `401`; aviso de prueba y aviso real → `200`.
 
 ---
 
