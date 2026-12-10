@@ -30,6 +30,8 @@ usando n8n como sistema del developer, y con Python y Node (sección 17).
 15. [Referencia rápida de la API](#15-referencia-rápida-de-la-api)
 16. [Ejemplo completo probado (n8n)](#16-ejemplo-completo-probado-n8n)
 17. [Ejemplos en Python y Node](#17-ejemplos-en-python-y-node)
+18. [Paso a paso con n8n, sin programar](#18-paso-a-paso-con-n8n-sin-programar)
+19. [Problemas al conectar](#19-problemas-al-conectar)
 
 ---
 
@@ -220,6 +222,9 @@ Al terminar, a tu dirección le llega el aviso **`cliente.conectado`**:
 ```
 
 **Guarda el `phone_number_id`** en la ficha de tu cliente (`id_externo`): lo necesitas para responder desde ese número.
+
+> **Sin enlace:** si tienes acceso al Facebook del dueño del número (o es tu propio número), puedes conectarlo tú:
+> en el panel, **Desarrolladores**, escribe el nombre del cliente y presiona **Conectar yo**. Se abre la misma ventana de Meta.
 
 ---
 
@@ -575,6 +580,48 @@ if __name__ == "__main__":
 4. Escribe al número de tu cliente: te llega *"Recibí tu mensaje: …"*.
 
 Resultados de la prueba: sin firma → `401`; firma de hace 10 minutos → `401`; aviso de prueba y aviso real → `200`.
+
+
+---
+
+## 18. Paso a paso con n8n, sin programar
+
+El recorrido completo con la plantilla lista (`ejemplos/n8n/cadabra-bot-base.json`), tal como lo probamos. Unos 15 minutos.
+
+1. **Importa la plantilla.** En n8n: *Create workflow → menú ⋯ → Import from File*. Aparece *Cadabra – bot base* con
+   4 nodos: **Mensaje de Cadabra** (recibe), **Calcular firma**, **¿Firma OK y es un mensaje?** y **Responder por WhatsApp**.
+2. **Crea tu llave y tu credencial.** En el panel: *Desarrolladores → Llaves de acceso → Crear llave*. De **prueba**
+   (`cbr_test_`) para ensayar sin enviar nada a WhatsApp, o **real** (`cbr_live_`) para que llegue. Se muestra una sola vez.
+   En n8n abre **Responder por WhatsApp** → *Credential for Header Auth* → **Create new credential**:
+   *Name* = `Authorization`, *Value* = `Bearer ` + tu llave (con un espacio después de *Bearer*). Nómbrala, por ejemplo, *Cadabra API*.
+   > **Ojo:** si ya tienes otras credenciales Header Auth, n8n puede elegir una sola. Revisa que el nodo use la de Cadabra.
+3. **Activa el flujo y copia su dirección.** Guarda y activa el flujo (*Active*, arriba a la derecha). En el nodo
+   **Mensaje de Cadabra** copia la **Production URL**, no la *Test URL* (esa solo funciona con el editor abierto escuchando).
+4. **Registra la dirección y copia el secreto.** En el panel: *Desarrolladores → Tu sistema (webhook de la cuenta)*, pega la
+   Production URL y presiona **Guardar**. Copia el **secreto de firma** (`whsec_…`). En n8n, en el nodo **Calcular firma**,
+   reemplaza `PEGA_AQUI_TU_SECRETO_whsec_` por tu secreto y guarda el flujo.
+5. **Envía una prueba.** En el panel presiona **Enviar prueba**: debe decir *Tu sistema recibió la prueba ✓* y en
+   *Últimas entregas* aparece una fila **Llegó**. En n8n la verás en *Executions*.
+6. **Conecta un número.** En *Desarrolladores* escribe el nombre del cliente y elige **Crear enlace de invitación**
+   (tu cliente lo conecta con su propio Facebook) o **Conectar yo** (lo haces tú con el Facebook del dueño). Si el número
+   ya se usa en la app **WhatsApp Business** y debe seguir funcionando ahí (coexistencia), **escribe ese número** cuando
+   Meta lo pida: no hay un botón aparte. Luego confirma con el código o QR que llega a la app.
+7. **Escribe desde tu celular.** Manda «hola» al número conectado: la plantilla responde *Recibí tu mensaje: hola* y todo
+   queda en **Conversaciones**. Después pon tu agente entre *¿Firma OK…?* y *Responder por WhatsApp* (por ejemplo, el nodo **AI Agent**).
+
+---
+
+## 19. Problemas al conectar
+
+| Lo que ves | Por qué pasa | Qué hacer |
+|---|---|---|
+| «Ese número ya está conectado a un agente de Cadabra» | El número ya lo atiende otra cuenta de Cadabra (por ejemplo, el agente IA de Cadabra) | Escríbenos para traspasarlo a tu cuenta Developer |
+| «Conectado con avisos» y una nota sobre la sincronización | En coexistencia Meta copia contactos e historial una sola vez; si ya se había sincronizado, lo rechaza (código `#135000`) | Nada: el número quedó conectado y funciona normal |
+| La prueba falla con 404 | Usaste la *Test URL* o el flujo de n8n no está activo | Activa el flujo y registra la **Production URL** |
+| La prueba llega a n8n pero no responde | El secreto del nodo *Calcular firma* no coincide | Copia de nuevo el secreto; si usaste *Cambiar secreto*, actualízalo también en n8n |
+| *Responder por WhatsApp* da 401 | La credencial no es la de Cadabra, falta `Bearer ` o la llave fue anulada | Revisa la credencial: `Authorization` = `Bearer cbr_…` |
+| Responde «ok» pero el mensaje no llega al celular | Usas una llave de **prueba** (`cbr_test_`): simula el envío | Crea una llave **real** (`cbr_live_`) y cámbiala en la credencial |
+| No puedes conectar otro número | La prueba gratis incluye 1 número | Escríbenos para activar tu plan |
 
 ---
 
