@@ -1,6 +1,7 @@
 """API pública para developers ("Tu WhatsApp, conectado a tu propio sistema").
 
 Con API key (Authorization: Bearer cbr_live_… / cbr_test_…):
+  GET  /v1/lineas/estado                          estado de salud de tus números (?linea=<id> para uno)
   GET  /v1/ping                                   ¿funciona mi llave? → empresa y líneas
   POST /v1/messages                               enviar texto, plantilla, imagen, documento o botones
   GET  /v1/media/{media_id}                       descargar un archivo recibido en una línea de la empresa
@@ -22,6 +23,8 @@ Cuenta pagada (ver consumo.py): 5.000 enviados por número al mes; avisos por co
 
 Solo Cadabra (X-Cadabra-Admin):
   POST /v1/admin/api-keys                         crea una llave para una empresa (se muestra una sola vez)
+  GET  /v1/admin/empresas/{e}/salud               tablero de salud de los números (estado, motivos, historial)
+  GET  /v1/admin/salud                            vista de Cadabra: todas las empresas + alertas + huella
 
 Toda consulta corre con el tenant de la llave (RLS); además cada SQL filtra por tenant explícitamente.
 """
@@ -49,6 +52,7 @@ from cadabra.developers.mensajes import (
 )
 from cadabra.messaging import media
 from cadabra.messaging.whatsapp_api import ClienteWhatsApp
+from cadabra.salud.repo import RepoSalud, RepoSaludSql
 
 log = logging.getLogger(__name__)
 router = APIRouter(prefix="/v1", tags=["developers"])
@@ -97,6 +101,10 @@ async def _cuenta_vigente(repo: cuenta.RepoCuenta, tenant_id: int) -> cuenta.Cue
     return c
 
 
+def get_repo_salud() -> RepoSalud:
+    return RepoSaludSql()
+
+
 # ── Endpoints con API key ───────────────────────────────────────────────────────────────────────────────────
 
 @router.get("/ping")
@@ -107,6 +115,24 @@ async def ping(llave: Annotated[Llave, Depends(requiere())],
     return {"ok": True, "empresa": llave.tenant_id, "modo": llave.modo, "permisos": list(llave.scopes),
             "lineas": await repo.lineas(llave.tenant_id),
             "cuenta": cuenta.vista(await repo_cuenta.obtener(llave.tenant_id))}
+
+
+@router.get("/lineas/estado")
+async def estado_lineas(llave: Annotated[Llave, Depends(requiere())],
+                        repo: Annotated[RepoSalud, Depends(get_repo_salud)],
+                        linea: Annotated[str | None, Query(max_length=40)] = None) -> dict[str, Any]:
+    """Estado de salud de tus números (se revisa cada 15 min): motivos, qué hacer e historial de 30 días.
+
+    Con ?linea=<phone_number_id> devuelve solo ese número (404 si no es tuyo o aún no se revisa).
+    """
+    tablero = await repo.tablero(llave.tenant_id)
+    if linea is None:
+        return tablero
+    for fila in tablero["lineas"]:
+        if fila["phone_number_id"] == linea:
+            return {"linea": fila}
+    raise HTTPException(404, detail={"error": "linea_no_encontrada",
+                                     "mensaje": "Ese número no es tuyo o todavía no tiene su primera revisión"})
 
 
 @router.post("/messages")
@@ -518,6 +544,20 @@ async def admin_listar_entregas(
     linea: Annotated[str | None, Query()] = None,
 ) -> dict[str, Any]:
     return {"entregas": await destinos.listar(empresa, limite, linea)}
+
+
+# Tablero de salud de los números (salud/, migración 0009): lo muestra el panel en Desarrolladores.
+
+@router.get("/admin/salud", dependencies=[Depends(autorizar)], tags=["administración"])
+async def admin_salud_todas(repo: Annotated[RepoSalud, Depends(get_repo_salud)]) -> dict[str, Any]:
+    """Vista de Cadabra: todos los números de todas las empresas (developers y agente). La usa el panel (Empresas)
+    y el chequeo de salud de n8n, que avisa por WhatsApp cuando cambia `huella`."""
+    return await repo.vista_cadabra()
+
+
+@router.get("/admin/empresas/{empresa}/salud", dependencies=[Depends(autorizar)], tags=["administración"])
+async def admin_salud(empresa: int, repo: Annotated[RepoSalud, Depends(get_repo_salud)]) -> dict[str, Any]:
+    return await repo.tablero(empresa)
 
 
 # Prueba gratis del plan Developer (la inicia o termina Cadabra desde el panel, Empresas).

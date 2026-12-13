@@ -41,6 +41,10 @@ class Settings(BaseSettings):
     resend_from_email: str = ""
     aviso_cadabra_email: str = "contacto@cadabra.cl"   # copia de cada aviso a Cadabra
 
+    # Tablero de salud de los números (salud/). Apagado por defecto: se enciende tras aplicar la migración 0009.
+    salud_activa: bool = False
+    salud_cada_segundos: int = 900                 # cada cuánto se revisa cada número (consulta de solo lectura a Meta)
+
     # Motor del agente
     modo_ensayo: bool = True                       # True: procesa y registra, pero NO envía ni escribe en el CRM
     debounce_segundos: float = 8.0                 # espera para agrupar mensajes seguidos (igual que n8n)

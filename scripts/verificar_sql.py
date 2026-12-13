@@ -20,6 +20,7 @@ from cadabra.developers import entregas as dev_entregas
 from cadabra.developers import llaves as dev_llaves
 from cadabra.developers import mensajes as dev_mensajes
 from cadabra.messaging import ruteo
+from cadabra.salud import repo as salud_repo
 from cadabra.tools import catalogo, crm, gestion
 
 CONSULTAS = {
@@ -52,6 +53,12 @@ CONSULTAS = {
     "dev_ultimo_entrante": dev_mensajes.SQL_ULTIMO_ENTRANTE, "dev_conversacion": dev_mensajes.SQL_CONVERSACION,
     "dev_mensaje": dev_mensajes.SQL_MENSAJE, "dev_estado": dev_mensajes.SQL_ESTADO,
     "dev_historial_panel": dev_mensajes.SQL_HISTORIAL_PANEL, "dev_uso": dev_mensajes.SQL_USO,
+    # Tablero de salud (salud_senales funciona ya; los otros 10 requieren la migración 0009)
+    "salud_senales": salud_repo.SQL_SENALES, "salud_lineas": salud_repo.SQL_LINEAS,
+    "salud_guardar": salud_repo.SQL_GUARDAR, "salud_cerrar": salud_repo.SQL_CERRAR, "salud_abrir": salud_repo.SQL_ABRIR,
+    "salud_anterior": salud_repo.SQL_ANTERIOR, "salud_pendientes": salud_repo.SQL_PENDIENTES,
+    "salud_marcar": salud_repo.SQL_MARCAR, "salud_tablero": salud_repo.SQL_TABLERO,
+    "salud_historial": salud_repo.SQL_HISTORIAL, "salud_todas": salud_repo.SQL_TODAS,
     # guardar_en_crm arma su SQL según los campos: se verifica con todas las columnas permitidas.
     "crm_insertar": text("insert into crm.crm_leads (" + ", ".join(crm.COLUMNAS) + ", empresa, contact_id, phone) values ("
                          + ", ".join(f":{c}" for c in crm.COLUMNAS) + ", :empresa, :contact_id, :phone) returning id"),

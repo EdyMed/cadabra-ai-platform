@@ -293,6 +293,24 @@ def test_ping_con_y_sin_llave(entorno):
     assert r["ok"] and r["empresa"] == 4 and {x["phone_number_id"] for x in r["lineas"]} == {PN, PN_AGENTE, PN_OTRO_CLIENTE}
 
 
+def test_estado_lineas_usa_el_tenant_de_la_llave(entorno):
+    pedidos = []
+
+    class RepoTablero:
+        async def tablero(self, tenant_id, limite_historial=100):
+            pedidos.append(tenant_id)
+            return {"resumen": {"operativo": 1}, "lineas": [{"phone_number_id": PN, "estado": "operativo"}]}
+
+    c, _ = entorno()
+    c.app.dependency_overrides[api.get_repo_salud] = lambda: RepoTablero()
+    assert c.get("/v1/lineas/estado").status_code == 401
+    assert c.get("/v1/lineas/estado", headers=_auth()).json()["resumen"] == {"operativo": 1}
+    assert c.get(f"/v1/lineas/estado?linea={PN}", headers=_auth()).json()["linea"]["estado"] == "operativo"
+    r = c.get("/v1/lineas/estado?linea=999", headers=_auth())
+    assert r.status_code == 404 and r.json()["detail"]["error"] == "linea_no_encontrada"
+    assert pedidos == [4, 4, 4]          # siempre la empresa de la llave, nunca una pedida por el cliente
+
+
 def test_scope_y_limite_por_minuto(entorno):
     c, _ = entorno(limite=2)
     assert c.post("/v1/messages", json=TEXTO, headers=_auth(LLAVE_SOLO_MEDIA)).status_code == 403

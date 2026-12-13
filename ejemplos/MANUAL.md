@@ -32,6 +32,7 @@ usando n8n como sistema del developer, y con Python y Node (sección 17).
 17. [Ejemplos en Python y Node](#17-ejemplos-en-python-y-node)
 18. [Paso a paso con n8n, sin programar](#18-paso-a-paso-con-n8n-sin-programar)
 19. [Problemas al conectar](#19-problemas-al-conectar)
+20. [Estado de tus números](#20-estado-de-tus-números)
 
 ---
 
@@ -131,7 +132,7 @@ Respuesta (resumida):
 ```json
 {"url": "https://TU-N8N/webhook/cadabra-mis-clientes", "activo": true, "cuenta": true,
  "phone_number_id": null, "secreto": "whsec_…",
- "eventos": ["mensaje.recibido", "mensaje.estado", "mensaje.enviado_desde_app", "cliente.conectado"]}
+ "eventos": ["mensaje.recibido", "mensaje.estado", "mensaje.enviado_desde_app", "cliente.conectado", "linea.estado"]}
 ```
 
 Enviar un aviso de prueba y revisar si llegó:
@@ -276,6 +277,7 @@ Todos llegan por `POST` con JSON y los mismos campos base: `evento`, `evento_id`
 | `mensaje.estado` | Un mensaje que enviaste cambia de estado | `estado`: `{mensaje_id, estado: sent/delivered/read/failed, error}` |
 | `mensaje.enviado_desde_app` | Tu cliente responde a mano desde la app WhatsApp Business (coexistencia) | `contacto`, `mensaje` |
 | `cliente.conectado` | Un cliente tuyo terminó de conectar su WhatsApp | `cliente: {id, id_externo, nombre}` |
+| `linea.estado` | Uno de tus números cambia de estado de salud (ver sección 20) | `estado`, `estado_anterior`, `motivos: [{codigo, severidad, texto, accion}]` |
 
 **Recomendaciones:**
 
@@ -396,6 +398,7 @@ Base: `https://plataforma.appcadabra.cl` · Encabezado: `Authorization: Bearer c
 | Método | Ruta | Para qué |
 |---|---|---|
 | GET | `/v1/ping` | Probar la llave; lista tus números |
+| GET | `/v1/lineas/estado` | Estado de salud de tus números (`?linea=<phone_number_id>` para uno) |
 | GET · PUT | `/v1/webhook` | Ver / guardar la dirección de tu cuenta |
 | POST | `/v1/webhook/prueba` | Enviar un aviso de prueba |
 | POST | `/v1/webhook/rotar-secreto` | Nuevo secreto de firma |
@@ -622,6 +625,48 @@ El recorrido completo con la plantilla lista (`ejemplos/n8n/cadabra-bot-base.jso
 | *Responder por WhatsApp* da 401 | La credencial no es la de Cadabra, falta `Bearer ` o la llave fue anulada | Revisa la credencial: `Authorization` = `Bearer cbr_…` |
 | Responde «ok» pero el mensaje no llega al celular | Usas una llave de **prueba** (`cbr_test_`): simula el envío | Crea una llave **real** (`cbr_live_`) y cámbiala en la credencial |
 | No puedes conectar otro número | La prueba gratis incluye 1 número | Escríbenos para activar tu plan |
+
+---
+
+## 20. Estado de tus números
+
+Cada 15 minutos revisamos cada número con Meta y con tu sistema, y le asignamos un estado: **operativo**,
+**atención**, **problema** o **desconectado**. Lo ves en el panel, en **Desarrolladores → Estado de tus números**.
+
+- **Por correo:** te avisamos cuando aparece un problema, te lo recordamos cada 24 horas si sigue y te avisamos
+  cuando se resuelve.
+- **En tu sistema:** recibes el evento `linea.estado` cada vez que un número cambia de estado. Si tu sistema no lo
+  usa, simplemente ignóralo (responde 200 igual).
+- **Por API:**
+
+```bash
+curl -s https://plataforma.appcadabra.cl/v1/lineas/estado -H "Authorization: Bearer cbr_live_..."
+```
+
+Respuesta (resumida):
+
+```json
+{"resumen": {"operativo": 3, "atencion": 1, "problema": 0, "desconectado": 0},
+ "lineas": [{"phone_number_id": "1234567890", "estado": "atencion", "calidad": "YELLOW",
+             "motivos": [{"codigo": "calidad_amarilla", "severidad": "atencion",
+                          "texto": "La calidad del número bajó a amarillo.",
+                          "accion": "Revisa qué mensajes envías antes de que pase a rojo."}],
+             "fallas_24h": 0, "revisado_en": "2026-12-12T14:30:00+00:00", "historial": []}]}
+```
+
+| Estado | Código | Qué significa y qué hacer |
+|---|---|---|
+| Atención | `calidad_amarilla` | La calidad bajó a amarillo. Revisa qué mensajes envías antes de que pase a rojo. |
+| Atención | `consumo_80` | El número usó el 80 % de los mensajes del mes. Si vas a necesitar más, escríbenos antes del tope. |
+| Atención | `entregas_fallidas` | 3 o más avisos no llegaron a tu sistema en la última hora. Revisa la Actividad reciente en Desarrolladores. |
+| Atención | `meta_limitado` · `meta_pendiente` | Meta limita los envíos o el número no terminó su registro. Sigue la indicación de Meta o termina la conexión. |
+| Problema | `destino_pausado` | Tu sistema dejó de responder y pausamos los avisos. Revisa que esté activo y vuelve a guardar la URL en Desarrolladores → Tu sistema. |
+| Problema | `calidad_roja` | La calidad está en rojo y Meta puede bloquear el número. Los bloqueos y reportes de los contactos bajan la calidad. |
+| Problema | `consumo_100` | Se usaron los 5.000 mensajes del mes: los envíos se bloquean hasta el próximo mes (se siguen recibiendo). |
+| Problema | `prueba_vencida` | Terminó tu prueba gratis. Escríbenos para activar tu plan. |
+| Problema | `meta_bloqueado` · `meta_restricted` · `meta_flagged` · `meta_rate_limited` | Meta bloqueó o restringió los envíos. Revisa el Administrador de WhatsApp del cliente. |
+| Desconectado | `sin_acceso` | Cadabra perdió el acceso al número (permiso retirado o token inválido). Vuelve a conectarlo desde Desarrolladores. |
+| Desconectado | `meta_banned` · `meta_deleted` · `meta_disconnected` | Meta bloqueó, eliminó o desconectó el número. Revísalo en el Administrador de WhatsApp del cliente. |
 
 ---
 

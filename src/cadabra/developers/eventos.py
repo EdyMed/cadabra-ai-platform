@@ -9,13 +9,14 @@ Formato (igual para todos los lenguajes; la página Desarrolladores de la landin
 
 Eventos: mensaje.recibido · mensaje.estado (sent/delivered/read/failed) · mensaje.enviado_desde_app (eco de la app
 WhatsApp Business del dueño, coexistencia) · cliente.conectado (un cliente del developer terminó de conectar su
-WhatsApp; trae "cliente": {id, id_externo, nombre} y la línea nueva). Funciones puras: sin base ni red.
+WhatsApp; trae "cliente": {id, id_externo, nombre} y la línea nueva) · linea.estado (cambió el estado de salud de un
+número: operativo / atencion / problema / desconectado, con los motivos). Funciones puras: sin base ni red.
 """
 import hashlib
 from datetime import UTC, datetime
 from typing import Any
 
-TIPOS = ("mensaje.recibido", "mensaje.estado", "mensaje.enviado_desde_app", "cliente.conectado")
+TIPOS = ("mensaje.recibido", "mensaje.estado", "mensaje.enviado_desde_app", "cliente.conectado", "linea.estado")
 TIPOS_CON_MEDIO = ("image", "audio", "video", "document", "sticker")
 
 
@@ -103,6 +104,15 @@ def evento_cliente_conectado(cliente: dict[str, Any], pnid: str, numero: str = "
             "fecha": _ahora(), "linea": {"phone_number_id": pnid, "numero": numero},
             "cliente": {"id": cliente.get("id"), "id_externo": cliente.get("id_externo"),
                         "nombre": cliente.get("nombre")}}
+
+
+def evento_estado_linea(pnid: str, numero: str, estado: str, anterior: str | None,
+                        motivos: list[dict[str, str]], cambio: str) -> dict[str, Any]:
+    """Aviso al sistema del developer: cambió el estado de salud de un número (tablero de salud, salud/).
+    cambio = fecha del cambio (ISO): con el número y el estado hace único el evento_id."""
+    return {"evento": "linea.estado", "evento_id": _id_evento("linea", pnid, estado, cambio), "fecha": _ahora(),
+            "linea": {"phone_number_id": pnid, "numero": numero},
+            "estado": estado, "estado_anterior": anterior, "motivos": motivos}
 
 
 def evento_de_prueba(pnid: str, numero: str = "") -> dict[str, Any]:
