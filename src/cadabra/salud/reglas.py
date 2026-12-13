@@ -124,18 +124,35 @@ def _con_detalle(texto: str, salud: dict[str, Any]) -> str:
     return f"{texto} {detalle}" if detalle else texto
 
 
+# Errores de Meta que no tienen que ver con enviar mensajes (llamadas por SIP): se ignoran.
+ERRORES_AJENOS = {138024, 138025}
+# Los más comunes, en español. Los demás se muestran como los da Meta (en inglés).
+ERRORES_META = {
+    141006: "hay un problema con el medio de pago de la cuenta de WhatsApp; se bloquean las conversaciones que "
+            "inicia la empresa (plantillas)",
+    141010: "la empresa no ha pasado la verificación de negocio de Meta",
+}
+
+
 def _detalle_salud(salud: dict[str, Any]) -> str:
-    """Primer error de una entidad que NO puede enviar (Meta lo da en inglés; se muestra tal cual, recortado).
-    Se ignoran los errores de entidades que sí pueden enviar: Meta incluye ahí avisos ajenos (p. ej. llamadas SIP)."""
-    for entidad in salud.get("entities") or []:
-        entidad = entidad if isinstance(entidad, dict) else {}
-        if str(entidad.get("can_send_message") or "").upper() not in ("BLOCKED", "LIMITED"):
-            continue
-        for e in entidad.get("errors") or []:
-            texto = str((e or {}).get("error_description") or (e or {}).get("possible_solution") or "").strip()
-            if texto:
-                return f"Meta indica: {texto[:200]}"
-    return ""
+    """Causa según Meta: los errores de las entidades BLOQUEADAS primero y después los de las LIMITADAS (máx. 2).
+    Se ignoran las entidades que sí pueden enviar y los errores ajenos al envío (p. ej. llamadas SIP)."""
+    entidades = [e for e in (salud.get("entities") or []) if isinstance(e, dict)]
+    textos: list[str] = []
+    for nivel in ("BLOCKED", "LIMITED"):
+        for entidad in entidades:
+            if str(entidad.get("can_send_message") or "").upper() != nivel:
+                continue
+            for e in entidad.get("errors") or []:
+                e = e if isinstance(e, dict) else {}
+                codigo = e.get("error_code")
+                if codigo in ERRORES_AJENOS:
+                    continue
+                texto = ERRORES_META.get(codigo) or str(e.get("error_description") or e.get("possible_solution") or "")
+                texto = texto.strip()[:200]
+                if texto and texto not in textos:
+                    textos.append(texto)
+    return ("Meta indica: " + "; ".join(textos[:2]) + ".") if textos else ""
 
 
 def motivos_internos(s: Senales) -> list[Motivo]:

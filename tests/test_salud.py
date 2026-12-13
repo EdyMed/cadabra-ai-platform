@@ -55,6 +55,30 @@ def test_meta_bloquea_envios_y_muestra_su_indicacion():
     assert evaluar({**VERDE, "health_status": {"can_send_message": "LIMITED"}}, None, Senales()).estado == "atencion"
 
 
+def test_respuesta_real_13_12_medio_de_pago_y_no_sip():
+    # Respuesta real de Meta en producción (13-12): el número sale LIMITED por SIP (ajeno al envío), la WABA BLOCKED
+    # por el medio de pago y la empresa LIMITED por verificación. El motivo debe decir lo del pago, en español.
+    datos = {**VERDE, "health_status": {"can_send_message": "BLOCKED", "entities": [
+        {"entity_type": "PHONE_NUMBER", "can_send_message": "LIMITED",
+         "errors": [{"error_code": 138024, "error_description": "WhatsApp Business calling cannot use SIP because it is not enabled"}]},
+        {"entity_type": "WABA", "can_send_message": "BLOCKED",
+         "errors": [{"error_code": 141006, "error_description": "There is an error with the payment method."}]},
+        {"entity_type": "BUSINESS", "can_send_message": "LIMITED",
+         "errors": [{"error_code": 141010, "error_description": "The Business has not passed business verification."}]},
+        {"entity_type": "APP", "can_send_message": "AVAILABLE",
+         "errors": [{"error_code": 138025, "error_description": "This app cannot use SIP"}]}]}}
+    r = evaluar(datos, None, Senales())
+    texto = r.motivos[0].texto
+    assert r.estado == "problema" and r.motivos[0].codigo == "meta_bloqueado"
+    assert "medio de pago" in texto and "verificación de negocio" in texto
+    assert "SIP" not in texto and texto.index("medio de pago") < texto.index("verificación")
+    # Solo el aviso de SIP en una entidad limitada: no inventa una causa
+    solo_sip = {**VERDE, "health_status": {"can_send_message": "LIMITED", "entities": [
+        {"entity_type": "PHONE_NUMBER", "can_send_message": "LIMITED",
+         "errors": [{"error_code": 138024, "error_description": "SIP"}]}]}}
+    assert evaluar(solo_sip, None, Senales()).motivos[0].texto == "Meta limita los envíos de este número."
+
+
 def test_el_peor_motivo_manda_y_van_ordenados():
     r = evaluar({**VERDE, "quality_rating": "YELLOW", "status": "BANNED"}, None, Senales(destino_pausado=True))
     assert r.estado == "desconectado"
