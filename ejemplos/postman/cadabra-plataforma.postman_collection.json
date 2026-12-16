@@ -1,0 +1,504 @@
+{
+  "info": {
+    "name": "Cadabra · API de WhatsApp para developers",
+    "description": "Colección oficial de la Plataforma Cadabra (https://agente.appcadabra.cl/docs).\n\n1) En Variables, pega tu llave en `llave` (cbr_test_… para probar sin enviar de verdad; cbr_live_… para enviar), el phone_number_id de tu número en `linea` y tu celular en `para` (solo dígitos, ej. 56912345678).\n2) Parte por \"1. Probar conexión\": si responde ok, la llave funciona.\n3) Si WhatsApp rechaza un envío, la respuesta trae `mensaje` y `que_hacer` en español y el `meta_codigo`.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "auth": {
+    "type": "bearer",
+    "bearer": [
+      {
+        "key": "token",
+        "value": "{{llave}}",
+        "type": "string"
+      }
+    ]
+  },
+  "variable": [
+    {
+      "key": "base_url",
+      "value": "https://plataforma.appcadabra.cl/v1"
+    },
+    {
+      "key": "llave",
+      "value": "cbr_test_PEGA_AQUI_TU_LLAVE"
+    },
+    {
+      "key": "linea",
+      "value": "PEGA_AQUI_EL_PHONE_NUMBER_ID"
+    },
+    {
+      "key": "para",
+      "value": "56912345678"
+    },
+    {
+      "key": "cliente_id",
+      "value": ""
+    },
+    {
+      "key": "media_id",
+      "value": ""
+    }
+  ],
+  "item": [
+    {
+      "name": "1. Probar conexión",
+      "item": [
+        {
+          "name": "Ping (¿funciona mi llave?)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/ping",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "ping"
+              ]
+            },
+            "description": "Responde tu empresa, tus números y el estado de tu cuenta (activa, prueba o vencida)."
+          }
+        },
+        {
+          "name": "Estado de tus números",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/lineas/estado",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "lineas",
+                "estado"
+              ]
+            },
+            "description": "Salud de cada número (se revisa cada 15 min): operativo, atención, problema o desconectado, con motivos y qué hacer."
+          }
+        }
+      ]
+    },
+    {
+      "name": "2. Enviar mensajes",
+      "item": [
+        {
+          "name": "Texto",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/messages",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "messages"
+              ]
+            },
+            "description": "Solo dentro de las 24 h desde el último mensaje del cliente.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"linea\": \"{{linea}}\",\n  \"para\": \"{{para}}\",\n  \"tipo\": \"texto\",\n  \"texto\": \"Hola, ¿en qué te ayudo?\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "Plantilla (fuera de las 24 h)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/messages",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "messages"
+              ]
+            },
+            "description": "Usa una plantilla aprobada en el panel → Plantillas. `variables` = {{1}}, {{2}}… en orden.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"linea\": \"{{linea}}\",\n  \"para\": \"{{para}}\",\n  \"tipo\": \"plantilla\",\n  \"plantilla\": {\n    \"nombre\": \"nombre_de_tu_plantilla\",\n    \"idioma\": \"es\",\n    \"variables\": [\n      \"Juan\",\n      \"martes 10:00\"\n    ]\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "Imagen",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/messages",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "messages"
+              ]
+            },
+            "description": "La URL debe ser pública (https, sin login).",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"linea\": \"{{linea}}\",\n  \"para\": \"{{para}}\",\n  \"tipo\": \"imagen\",\n  \"url\": \"https://ejemplo.cl/foto.jpg\",\n  \"texto\": \"Texto opcional bajo la imagen\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "Documento",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/messages",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "messages"
+              ]
+            },
+            "description": "La URL debe ser pública (https, sin login).",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"linea\": \"{{linea}}\",\n  \"para\": \"{{para}}\",\n  \"tipo\": \"documento\",\n  \"url\": \"https://ejemplo.cl/cotizacion.pdf\",\n  \"nombre_archivo\": \"cotizacion.pdf\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "Botones (hasta 3)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/messages",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "messages"
+              ]
+            },
+            "description": "Título de cada botón: máximo 20 caracteres. Lo que elija el cliente llega como mensaje.recibido con el id del botón.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"linea\": \"{{linea}}\",\n  \"para\": \"{{para}}\",\n  \"tipo\": \"botones\",\n  \"texto\": \"¿Qué necesitas?\",\n  \"botones\": [\n    {\n      \"id\": \"precios\",\n      \"titulo\": \"Ver precios\"\n    },\n    {\n      \"id\": \"humano\",\n      \"titulo\": \"Hablar con alguien\"\n    }\n  ]\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "3. Archivos recibidos",
+      "item": [
+        {
+          "name": "Descargar archivo",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/media/{{media_id}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "media",
+                "{{media_id}}"
+              ]
+            },
+            "description": "Pega en `media_id` el media_id que llegó en mensaje.recibido. Disponible 30 días."
+          }
+        }
+      ]
+    },
+    {
+      "name": "4. Tu webhook (donde te llegan los mensajes)",
+      "item": [
+        {
+          "name": "Ver webhook de la cuenta",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/webhook",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "webhook"
+              ]
+            },
+            "description": "URL configurada y secreto para verificar la firma X-Cadabra-Firma."
+          }
+        },
+        {
+          "name": "Configurar webhook de la cuenta",
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/webhook",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "webhook"
+              ]
+            },
+            "description": "Recibe los eventos de todos tus números. Debe ser https y pública (en n8n: la Production URL).",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"url\": \"https://tu-sistema.cl/webhook/cadabra\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "Enviar evento de prueba",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/webhook/prueba",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "webhook",
+                "prueba"
+              ]
+            },
+            "description": "Manda un mensaje.recibido de ejemplo a tu webhook para probar que lo recibe y valida la firma."
+          }
+        },
+        {
+          "name": "Últimas entregas",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/webhook/entregas?limite=20",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "webhook",
+                "entregas"
+              ],
+              "query": [
+                {
+                  "key": "limite",
+                  "value": "20"
+                }
+              ]
+            },
+            "description": "Qué se le envió a tu webhook y qué respondió."
+          }
+        },
+        {
+          "name": "Rotar secreto",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/webhook/rotar-secreto",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "webhook",
+                "rotar-secreto"
+              ]
+            },
+            "description": "Genera un secreto nuevo (el anterior deja de servir)."
+          }
+        },
+        {
+          "name": "Configurar webhook de un número",
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/lineas/{{linea}}/webhook",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "lineas",
+                "{{linea}}",
+                "webhook"
+              ]
+            },
+            "description": "Opcional: un webhook distinto solo para ese número.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"url\": \"https://tu-sistema.cl/webhook/cadabra-numero\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "5. Tus clientes",
+      "item": [
+        {
+          "name": "Crear cliente",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/clientes",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "clientes"
+              ]
+            },
+            "description": "Copia el `id` de la respuesta en la variable `cliente_id`.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"nombre\": \"Panadería Juanita\",\n  \"id_externo\": \"cliente-123\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "Listar clientes",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/clientes",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "clientes"
+              ]
+            },
+            "description": "Clientes con su número y estado (pendiente o conectado)."
+          }
+        },
+        {
+          "name": "Ver un cliente",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/clientes/{{cliente_id}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "clientes",
+                "{{cliente_id}}"
+              ]
+            },
+            "description": ""
+          }
+        },
+        {
+          "name": "Crear enlace de conexión",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/clientes/{{cliente_id}}/enlace",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "clientes",
+                "{{cliente_id}}",
+                "enlace"
+              ]
+            },
+            "description": "Envía este enlace a tu cliente para que conecte su WhatsApp en la ventana oficial de Meta. Vence en 7 días. Al terminar te llega el evento cliente.conectado."
+          }
+        }
+      ]
+    }
+  ]
+}

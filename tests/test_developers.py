@@ -381,7 +381,8 @@ def test_validacion_por_tipo_y_rechazo_de_meta(entorno):
     assert c.post("/v1/messages", json={**TEXTO, "tipo": "botones"}, headers=_auth()).status_code == 422
     c2, _ = entorno(meta_status=400, meta_datos={"error": {"message": "Invalid parameter", "code": 100}})
     r = c2.post("/v1/messages", json=TEXTO, headers=_auth())
-    assert r.status_code == 502 and "código 100" in r.json()["detail"]["mensaje"]
+    d = r.json()["detail"]
+    assert r.status_code == 502 and d["meta_codigo"] == 100 and "Invalid parameter" in d["mensaje"]
 
 
 def test_cuerpos_meta_de_cada_tipo():
@@ -793,3 +794,27 @@ def test_admin_guarda_el_correo_de_avisos(entorno):
     r = c.put("/v1/admin/empresas/4/cuenta", json={"prueba": False, "correo": "no-es-correo"},
               headers={"X-Cadabra-Admin": "adm"})
     assert r.status_code == 422
+
+
+# ── Errores de Meta traducidos (errores_meta.py) ────────────────────────────────────────────────────────────
+
+def test_error_de_meta_conocido_se_traduce(entorno):
+    c, _ = entorno(meta_status=400, meta_datos={"error": {"code": 131047, "message": "Re-engagement message"}})
+    r = c.post("/v1/messages", json=TEXTO, headers=_auth())
+    d = r.json()["detail"]
+    assert r.status_code == 502 and d["error"] == "whatsapp_rechazo" and d["meta_codigo"] == 131047
+    assert "24 horas" in d["mensaje"] and "plantilla" in d["que_hacer"]
+
+
+def test_error_de_meta_desconocido_conserva_el_original(entorno):
+    c, _ = entorno(meta_status=400, meta_datos={"error": {"code": 999999, "message": "Something odd",
+                                                          "error_data": {"details": "Detalle de Meta"}}})
+    d = c.post("/v1/messages", json=TEXTO, headers=_auth()).json()["detail"]
+    assert d["meta_codigo"] == 999999 and "Detalle de Meta" in d["mensaje"] and d["que_hacer"]
+
+
+def test_traducir_sin_codigo_no_falla():
+    from cadabra.developers import errores_meta
+    d = errores_meta.traducir(None, 500)
+    assert d["meta_codigo"] is None and "estado 500" in d["mensaje"]
+    assert errores_meta.traducir({"code": "131026"}, 400)["meta_codigo"] == 131026

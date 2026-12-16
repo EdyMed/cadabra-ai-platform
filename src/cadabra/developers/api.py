@@ -37,7 +37,7 @@ from pydantic import BaseModel, Field
 
 from cadabra.administration.lineas import autorizar
 from cadabra.core.config import Settings, get_settings
-from cadabra.developers import clientes, consumo, cuenta, entregas
+from cadabra.developers import clientes, consumo, cuenta, entregas, errores_meta
 from cadabra.developers.eventos import evento_de_prueba
 from cadabra.developers.firma import secreto_destino
 from cadabra.developers.llaves import Llave, RepoLlaves, generar, get_repo_llaves, requiere
@@ -170,9 +170,8 @@ async def enviar_mensaje(
                          f"{consumo.CONTACTO_CADABRA}. Los mensajes que te escriban te siguen llegando")
     status, datos = await crear_cliente(simulado).enviar_y_responder(mensaje.linea, cuerpo_meta(mensaje))
     if status >= 400:
-        e = datos.get("error") or {}
-        raise _error(502, "whatsapp_rechazo", f"WhatsApp rechazó el mensaje: {e.get('message') or status}"
-                     + (f" (código {e['code']})" if e.get("code") else ""))
+        # Error de Meta traducido al español, con qué hacer y el código original (errores_meta.py).
+        raise HTTPException(502, detail=errores_meta.traducir(datos.get("error"), status))
     mid = ((datos.get("messages") or [{}])[0]).get("id")
     if not simulado:
         await repo.guardar_saliente(llave.tenant_id, mensaje.linea, mensaje.para, texto_para_historial(mensaje),

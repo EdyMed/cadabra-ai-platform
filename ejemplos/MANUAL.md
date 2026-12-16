@@ -70,6 +70,8 @@ Dirección de la API: **`https://plataforma.appcadabra.cl`**
 
 ## 3. Paso 1 — Tu llave de acceso
 
+> **¿Pruebas con Postman?** Descarga la colección lista (18 peticiones) desde https://agente.appcadabra.cl/plataforma/descargas/cadabra-plataforma.postman_collection.json — está también en `ejemplos/postman/`. Impórtala, pega tu llave en la variable `llave` y parte por **Ping**. Con una llave `cbr_test_` los envíos son simulados.
+
 1. Entra al panel → **Desarrolladores** → **Llaves de acceso** → **Crear llave**.
 2. Copia la llave (`cbr_live_…`). **Se muestra una sola vez.** Guárdala como una contraseña.
 3. En cada llamada a la API, envíala en el encabezado:
@@ -366,7 +368,46 @@ Los errores vienen como `{"detail": {"error": "codigo", "mensaje": "explicación
 | 422 | `fuera_de_ventana` | Pasaron más de 24 h desde el último mensaje del contacto: usa una **plantilla** |
 | 422 | `url_invalida` | La dirección debe ser https y pública |
 | 429 | — | Demasiados envíos seguidos; espera unos segundos |
-| 502 | `whatsapp_rechazo` | Meta rechazó el mensaje (el `mensaje` trae el motivo) |
+| 502 | `whatsapp_rechazo` | WhatsApp rechazó el mensaje: trae `mensaje` y `que_hacer` en español y el `meta_codigo` (tabla de abajo) |
+
+### Errores de WhatsApp (`whatsapp_rechazo`)
+
+Cuando Meta rechaza un envío respondemos **502** con el motivo traducido:
+
+```json
+{"detail": {"error": "whatsapp_rechazo", "mensaje": "Pasaron más de 24 horas desde el último mensaje de este cliente.",
+  "que_hacer": "Envíale una plantilla aprobada…", "meta_codigo": 131047}}
+```
+
+Usa `meta_codigo` para decidir en tu sistema (por ejemplo, con 131047 envía una plantilla). Si el código no está en la tabla, `mensaje` trae el texto original de Meta.
+
+| meta_codigo | Qué pasó | Qué hacer |
+|---|---|---|
+| `131047` | Pasaron más de 24 horas desde el último mensaje de este cliente. | Envíale una plantilla aprobada (tipo "plantilla"); cuando responda se abre otra ventana de 24 h. |
+| `131026` | WhatsApp no pudo entregar el mensaje a ese número. | Revisa que el número sea correcto y tenga WhatsApp (con código de país, solo dígitos: 569…). También pasa si la persona usa una versión muy antigua de WhatsApp. |
+| `131021` | El destinatario es el mismo número que envía. | Usa como destinatario otro número. |
+| `131049` | Meta decidió no entregar este mensaje de marketing para cuidar la experiencia del usuario. | No lo reintentes de inmediato. Espera unos días antes de volver a enviarle marketing. |
+| `131050` | Esta persona pidió no recibir mensajes de marketing de tu empresa. | No le envíes más marketing. Sí puedes responderle si te escribe. |
+| `131056` | Enviaste demasiados mensajes seguidos a la misma persona. | Espera unos segundos antes de volver a escribirle a ese número. |
+| `130429` | Se superó el límite de envíos por segundo del número. | Envía más lento o usa una cola; reintenta en unos segundos. |
+| `131048` | Meta limitó los envíos de este número por posible spam (muchos bloqueos o reportes). | Revisa la calidad del número en el panel (Desarrolladores → Estado de tus números) y envía solo a personas que aceptaron recibir mensajes. |
+| `131042` | Hay un problema con el medio de pago de la cuenta de WhatsApp. | El dueño del número debe revisar Administrador de WhatsApp → Configuración de pagos. |
+| `131031` | La cuenta de WhatsApp está bloqueada por Meta. | El dueño del número debe revisar el Administrador de WhatsApp; escríbenos si necesitas ayuda. |
+| `368` | Meta bloqueó temporalmente este número por incumplir sus políticas. | Revisa el aviso en el Administrador de WhatsApp. No sigas enviando hasta resolverlo. |
+| `133010` | El número no está registrado en WhatsApp Business Platform. | Vuelve a conectar el número desde el panel o escríbenos. |
+| `131051` | WhatsApp no admite ese tipo de mensaje. | Usa uno de los tipos que acepta la API. |
+| `131053` | WhatsApp no pudo descargar el archivo desde la URL. | Revisa que la URL sea pública (https, sin login), que el archivo exista y que pese menos de lo que permite WhatsApp (imágenes 5 MB, documentos 100 MB). |
+| `131008` | Falta un dato obligatorio en el mensaje. | Revisa el cuerpo del envío. |
+| `131009` | Uno de los datos del mensaje no es válido. | Revisa el cuerpo del envío. |
+| `100` | Uno de los datos del mensaje no es válido. | Revisa el cuerpo del envío. |
+| `132000` | La cantidad de variables no coincide con la plantilla. | Envía exactamente las variables que tiene el cuerpo de la plantilla ({{1}}, {{2}}…), en orden. |
+| `132001` | La plantilla no existe con ese nombre e idioma, o aún no está aprobada. | Revisa el nombre exacto y el idioma (por ejemplo "es") en el panel → Plantillas. |
+| `132005` | El texto de la plantilla con las variables es demasiado largo. | Acorta las variables. |
+| `132007` | El contenido de las variables no cumple las reglas de Meta. | Evita saltos de línea, tabulaciones o más de 4 espacios seguidos dentro de las variables. |
+| `132012` | El formato de una variable no coincide con el de la plantilla. | Revisa el tipo de cada variable (texto, fecha, moneda). |
+| `132015` | La plantilla está pausada por baja calidad. | Revísala en el panel → Plantillas; usa otra mientras tanto. |
+| `132016` | La plantilla fue desactivada por Meta. | Crea una plantilla nueva en el panel → Plantillas. |
+| `190` | La conexión de Cadabra con WhatsApp venció. | No depende de ti: escríbenos y lo resolvemos. |
 
 ---
 
