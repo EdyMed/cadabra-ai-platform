@@ -10,13 +10,15 @@ Formato (igual para todos los lenguajes; la página Desarrolladores de la landin
 Eventos: mensaje.recibido · mensaje.estado (sent/delivered/read/failed) · mensaje.enviado_desde_app (eco de la app
 WhatsApp Business del dueño, coexistencia) · cliente.conectado (un cliente del developer terminó de conectar su
 WhatsApp; trae "cliente": {id, id_externo, nombre} y la línea nueva) · linea.estado (cambió el estado de salud de un
-número: operativo / atencion / problema / desconectado, con los motivos). Funciones puras: sin base ni red.
+número: operativo / atencion / problema / desconectado, con los motivos) · contacto.baja / contacto.alta (un contacto
+pidió no recibir más mensajes, o volver a recibirlos; ver bajas.py). Funciones puras: sin base ni red.
 """
 import hashlib
 from datetime import UTC, datetime
 from typing import Any
 
-TIPOS = ("mensaje.recibido", "mensaje.estado", "mensaje.enviado_desde_app", "cliente.conectado", "linea.estado")
+TIPOS = ("mensaje.recibido", "mensaje.estado", "mensaje.enviado_desde_app", "cliente.conectado", "linea.estado",
+         "contacto.baja", "contacto.alta")
 TIPOS_CON_MEDIO = ("image", "audio", "video", "document", "sticker")
 
 
@@ -113,6 +115,14 @@ def evento_estado_linea(pnid: str, numero: str, estado: str, anterior: str | Non
     return {"evento": "linea.estado", "evento_id": _id_evento("linea", pnid, estado, cambio), "fecha": _ahora(),
             "linea": {"phone_number_id": pnid, "numero": numero},
             "estado": estado, "estado_anterior": anterior, "motivos": motivos}
+
+
+def evento_contacto(pedido: str, linea: dict[str, str], telefono: str, origen: str, referencia: str) -> dict[str, Any]:
+    """contacto.baja / contacto.alta. origen = 'mensaje' (lo escribió el contacto) o 'api' (lo registró el developer).
+    referencia (id del mensaje o fecha) hace único el evento_id."""
+    return {"evento": f"contacto.{pedido}", "evento_id": _id_evento("contacto", pedido, linea["phone_number_id"],
+                                                                     telefono, referencia),
+            "fecha": _ahora(), "linea": linea, "contacto": {"telefono": telefono, "nombre": ""}, "origen": origen}
 
 
 def evento_de_prueba(pnid: str, numero: str = "") -> dict[str, Any]:

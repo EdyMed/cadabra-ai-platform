@@ -33,6 +33,7 @@ usando n8n como sistema del developer, y con Python y Node (sección 17).
 18. [Paso a paso con n8n, sin programar](#18-paso-a-paso-con-n8n-sin-programar)
 19. [Problemas al conectar](#19-problemas-al-conectar)
 20. [Estado de tus números](#20-estado-de-tus-números)
+21. [Contactos que piden no recibir más mensajes (baja)](#21-contactos-que-piden-no-recibir-más-mensajes-baja)
 
 ---
 
@@ -70,7 +71,7 @@ Dirección de la API: **`https://plataforma.appcadabra.cl`**
 
 ## 3. Paso 1 — Tu llave de acceso
 
-> **¿Pruebas con Postman?** Descarga la colección lista (18 peticiones) desde https://agente.appcadabra.cl/plataforma/descargas/cadabra-plataforma.postman_collection.json — está también en `ejemplos/postman/`. Impórtala, pega tu llave en la variable `llave` y parte por **Ping**. Con una llave `cbr_test_` los envíos son simulados.
+> **¿Pruebas con Postman?** Descarga la colección lista (21 peticiones) desde https://agente.appcadabra.cl/plataforma/descargas/cadabra-plataforma.postman_collection.json — está también en `ejemplos/postman/`. Impórtala, pega tu llave en la variable `llave` y parte por **Ping**. Con una llave `cbr_test_` los envíos son simulados.
 
 1. Entra al panel → **Desarrolladores** → **Llaves de acceso** → **Crear llave**.
 2. Copia la llave (`cbr_live_…`). **Se muestra una sola vez.** Guárdala como una contraseña.
@@ -134,7 +135,8 @@ Respuesta (resumida):
 ```json
 {"url": "https://TU-N8N/webhook/cadabra-mis-clientes", "activo": true, "cuenta": true,
  "phone_number_id": null, "secreto": "whsec_…",
- "eventos": ["mensaje.recibido", "mensaje.estado", "mensaje.enviado_desde_app", "cliente.conectado", "linea.estado"]}
+ "eventos": ["mensaje.recibido", "mensaje.estado", "mensaje.enviado_desde_app", "cliente.conectado", "linea.estado",
+             "contacto.baja", "contacto.alta"]}
 ```
 
 Enviar un aviso de prueba y revisar si llegó:
@@ -280,6 +282,8 @@ Todos llegan por `POST` con JSON y los mismos campos base: `evento`, `evento_id`
 | `mensaje.enviado_desde_app` | Tu cliente responde a mano desde la app WhatsApp Business (coexistencia) | `contacto`, `mensaje` |
 | `cliente.conectado` | Un cliente tuyo terminó de conectar su WhatsApp | `cliente: {id, id_externo, nombre}` |
 | `linea.estado` | Uno de tus números cambia de estado de salud (ver sección 20) | `estado`, `estado_anterior`, `motivos: [{codigo, severidad, texto, accion}]` |
+| `contacto.baja` | Un contacto pidió no recibir más mensajes (ver sección 21) | `contacto`, `origen: "mensaje"` |
+| `contacto.alta` | Un contacto que estaba de baja pidió volver a recibir mensajes | `contacto`, `origen: "mensaje"` |
 
 **Recomendaciones:**
 
@@ -365,6 +369,9 @@ Los errores vienen como `{"detail": {"error": "codigo", "mensaje": "explicación
 | 409 | `linea_no_conectada` | El número está desconectado; tu cliente debe reconectarlo |
 | 409 | `cliente_ya_conectado` | Ese cliente ya conectó; no necesita enlace |
 | 409 | `limite_numeros` | Ya tienes los números que permite tu plan (la prueba gratis incluye 1) |
+| 409 | `contacto_dado_de_baja` | Ese contacto pidió no recibir más mensajes en ese número: no se le envían plantillas (sección 21) |
+| 404 | `baja_no_encontrada` | Ese contacto no estaba dado de baja en ese número |
+| 422 | `telefono_invalido` | El teléfono debe tener entre 6 y 20 dígitos, con código de país |
 | 422 | `fuera_de_ventana` | Pasaron más de 24 h desde el último mensaje del contacto: usa una **plantilla** |
 | 422 | `url_invalida` | La dirección debe ser https y pública |
 | 429 | — | Demasiados envíos seguidos; espera unos segundos |
@@ -450,6 +457,9 @@ Base: `https://plataforma.appcadabra.cl` · Encabezado: `Authorization: Bearer c
 | POST | `/v1/clientes/{id}/enlace` | Enlace para que el cliente conecte su WhatsApp |
 | POST | `/v1/messages` | Enviar un mensaje |
 | GET | `/v1/media/{media_id}` | Descargar un archivo recibido |
+| GET | `/v1/bajas?linea=` | Contactos dados de baja (sección 21) |
+| POST | `/v1/bajas` | Registrar una baja pedida por otro canal (`linea`, `telefono`) |
+| DELETE | `/v1/bajas/{phone_number_id}/{telefono}` | Reactivar a un contacto que volvió a aceptar |
 
 Documentación interactiva con todos los campos: `https://plataforma.appcadabra.cl/docs`
 
@@ -708,6 +718,43 @@ Respuesta (resumida):
 | Problema | `meta_bloqueado` · `meta_restricted` · `meta_flagged` · `meta_rate_limited` | Meta bloqueó o restringió los envíos. Revisa el Administrador de WhatsApp del cliente. |
 | Desconectado | `sin_acceso` | Cadabra perdió el acceso al número (permiso retirado o token inválido). Vuelve a conectarlo desde Desarrolladores. |
 | Desconectado | `meta_banned` · `meta_deleted` · `meta_disconnected` | Meta bloqueó, eliminó o desconectó el número. Revísalo en el Administrador de WhatsApp del cliente. |
+
+
+---
+
+## 21. Contactos que piden no recibir más mensajes (baja)
+
+Las reglas de WhatsApp exigen respetar a quien pide no recibir más mensajes. Enviarle plantillas a esa persona genera
+bloqueos y reportes, baja la calidad del número de tu cliente y puede terminar en una restricción de Meta. Cadabra lo
+controla por ti:
+
+- **Si el contacto escribe solo una palabra de baja**, queda dado de baja **en ese número**: `BAJA`, `STOP`,
+  `dar de baja`, `no me escriban más`, `no quiero recibir más mensajes`, `desuscribir`… (sin importar mayúsculas,
+  tildes ni signos). Se compara el mensaje completo: *"quiero dar de baja mi pedido"* **no** cuenta como baja.
+- **Si después escribe `ALTA` o `START`**, vuelve a quedar habilitado.
+- **Tu sistema recibe igual el mensaje** (`mensaje.recibido`) y además el evento `contacto.baja` (o `contacto.alta`).
+  Es buena práctica responderle confirmando, por ejemplo: *"Listo, no te enviaremos más mensajes. Si cambias de idea,
+  escribe ALTA."*
+- **Con la baja activa, la API rechaza las plantillas** a ese contacto en ese número (`409 contacto_dado_de_baja`),
+  también con llaves de prueba. **Las respuestas dentro de las 24 h sí se permiten**: si vuelve a escribir, es él
+  quien está conversando.
+- La baja es **por número**: si el mismo contacto es cliente de otro de tus clientes, en ese otro número sigue
+  habilitado.
+
+**Por API** (con tu llave):
+
+```bash
+# Ver los contactos dados de baja (todos, o solo de un número con ?linea=)
+curl -s "https://plataforma.appcadabra.cl/v1/bajas?linea=PHONE_NUMBER_ID" -H "Authorization: Bearer cbr_live_..."
+
+# Registrar una baja que te pidieron por otro canal (correo, llamada, tu web…)
+curl -s -X POST https://plataforma.appcadabra.cl/v1/bajas -H "Authorization: Bearer cbr_live_..." \
+  -H "Content-Type: application/json" -d '{"linea": "PHONE_NUMBER_ID", "telefono": "56912345678"}'
+
+# Reactivar a un contacto (SOLO si volvió a aceptar recibir mensajes)
+curl -s -X DELETE https://plataforma.appcadabra.cl/v1/bajas/PHONE_NUMBER_ID/56912345678 \
+  -H "Authorization: Bearer cbr_live_..."
+```
 
 ---
 

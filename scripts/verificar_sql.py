@@ -13,6 +13,7 @@ from cadabra.administration import lineas
 from cadabra.agents import contexto
 from cadabra.conversations import entrada, puntaje, turno
 from cadabra.core.config import get_settings
+from cadabra.developers import bajas as dev_bajas
 from cadabra.developers import clientes as dev_clientes
 from cadabra.developers import consumo as dev_consumo
 from cadabra.developers import cuenta as dev_cuenta
@@ -59,6 +60,9 @@ CONSULTAS = {
     "salud_anterior": salud_repo.SQL_ANTERIOR, "salud_pendientes": salud_repo.SQL_PENDIENTES,
     "salud_marcar": salud_repo.SQL_MARCAR, "salud_tablero": salud_repo.SQL_TABLERO,
     "salud_historial": salud_repo.SQL_HISTORIAL, "salud_todas": salud_repo.SQL_TODAS,
+    # Baja de contactos (requieren la migración 0010)
+    "dev_baja_esta": dev_bajas.SQL_ESTA, "dev_baja_registrar": dev_bajas.SQL_REGISTRAR,
+    "dev_baja_quitar": dev_bajas.SQL_QUITAR, "dev_baja_listar": dev_bajas.SQL_LISTAR,
     # guardar_en_crm arma su SQL según los campos: se verifica con todas las columnas permitidas.
     "crm_insertar": text("insert into crm.crm_leads (" + ", ".join(crm.COLUMNAS) + ", empresa, contact_id, phone) values ("
                          + ", ".join(f":{c}" for c in crm.COLUMNAS) + ", :empresa, :contact_id, :phone) returning id"),

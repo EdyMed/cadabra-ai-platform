@@ -499,6 +499,84 @@
           }
         }
       ]
+    },
+    {
+      "name": "6. Bajas (contactos que no quieren más mensajes)",
+      "item": [
+        {
+          "name": "Ver bajas",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/bajas?linea={{linea}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "bajas"
+              ],
+              "query": [
+                {
+                  "key": "linea",
+                  "value": "{{linea}}"
+                }
+              ]
+            },
+            "description": "Contactos dados de baja. Sin ?linea= devuelve los de todos tus números."
+          }
+        },
+        {
+          "name": "Registrar baja",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/bajas",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "bajas"
+              ]
+            },
+            "description": "Para una baja que el contacto pidió por otro canal (correo, llamada, tu web). Las que pide escribiendo BAJA/STOP se registran solas.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"linea\": \"{{linea}}\",\n  \"telefono\": \"{{para}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "Reactivar contacto",
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/bajas/{{linea}}/{{para}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "bajas",
+                "{{linea}}",
+                "{{para}}"
+              ]
+            },
+            "description": "Úsalo SOLO si el contacto volvió a aceptar recibir mensajes."
+          }
+        }
+      ]
     }
   ]
 }

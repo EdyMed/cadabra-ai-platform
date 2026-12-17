@@ -26,7 +26,8 @@ from cadabra.conversations import multimedia, tope
 from cadabra.conversations.buzon import Buzon, clave_conversacion
 from cadabra.core.config import Settings
 from cadabra.db.session import sesion_sin_tenant, sesion_tenant
-from cadabra.developers.eventos import eventos_para_developer
+from cadabra.developers.bajas import RepoBajas, pedido_en, telefono_limpio
+from cadabra.developers.eventos import evento_contacto, eventos_para_developer
 from cadabra.developers.mensajes import registrar_media
 from cadabra.integrations.n8n import ClienteN8n
 from cadabra.messaging.whatsapp_api import ClienteWhatsApp
@@ -49,6 +50,8 @@ class Dependencias:
     entregar_a_developer: Callable[[int, str, dict[str, Any]], Awaitable[None]] | None = None
     # (tenant_id, phone_number_id, evento simple) → historial por línea (mensajes, ecos y estados de entrega).
     registrar_developer: Callable[[int, str, dict[str, Any]], Awaitable[None]] | None = None
+    # Baja (opt-out) de contactos en líneas 'webhook' (developers/bajas.py). None = no se revisan.
+    bajas: RepoBajas | None = None
 
 
 @dataclass(frozen=True)
@@ -151,7 +154,29 @@ async def lineas_webhook(evento: dict[str, Any], dep: Dependencias) -> set[str]:
             await dep.registrar_developer(tenant, pnid, ev)
         if dep.entregar_a_developer:
             await dep.entregar_a_developer(tenant, pnid, ev)
+        if ev["evento"] == "mensaje.recibido":
+            await revisar_baja(tenant, pnid, ev, dep)
     return webhook
+
+
+async def revisar_baja(tenant: int, pnid: str, ev: dict[str, Any], dep: Dependencias) -> None:
+    """Si el contacto escribió solo "BAJA"/"STOP"… (o "ALTA"), lo registra y avisa al developer. Un error acá no
+    debe frenar la entrega del mensaje, que ya se hizo: se registra en el log y sigue."""
+    pedido = pedido_en(str((ev.get("mensaje") or {}).get("texto") or ""))
+    if pedido is None or dep.bajas is None:
+        return
+    tel = telefono_limpio(ev["contacto"]["telefono"])
+    try:
+        if pedido == "baja":
+            cambio = await dep.bajas.registrar(tenant, pnid, tel, "mensaje", ev["mensaje"]["texto"])
+        else:
+            cambio = await dep.bajas.quitar(tenant, pnid, tel)
+    except Exception:
+        log.exception("no se pudo registrar la baja del contacto", extra={"datos": {"pnid": pnid}})
+        return
+    if cambio and dep.entregar_a_developer:
+        await dep.entregar_a_developer(tenant, pnid, evento_contacto(pedido, ev["linea"], tel, "mensaje",
+                                                                     ev["mensaje"]["id"]))
 
 
 async def procesar_evento(evento: dict[str, Any], dep: Dependencias) -> None:

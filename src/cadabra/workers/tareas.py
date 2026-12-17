@@ -19,6 +19,7 @@ from cadabra.conversations import entrada, multimedia, turno
 from cadabra.conversations.buzon import Buzon
 from cadabra.core.config import get_settings
 from cadabra.core.logging import configurar_logs
+from cadabra.developers.bajas import RepoBajasSql
 from cadabra.developers.mensajes import RepoMensajesSql
 from cadabra.integrations.n8n import ClienteN8n
 from cadabra.messaging import media
@@ -106,6 +107,7 @@ async def procesar_evento_whatsapp(evento: dict[str, Any]) -> None:
         buzon=Buzon(_redis()), redis=_redis(), settings=get_settings(), whatsapp=_whatsapp(), n8n=_n8n(),
         agendar_turno=_agendar_turno, leer_medio=_leer_medio,
         entregar_a_developer=_entregar_a_developer, registrar_developer=RepoMensajesSql().registrar_evento,
+        bajas=RepoBajasSql(),
     ))
 
 

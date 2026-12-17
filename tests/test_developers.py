@@ -15,7 +15,7 @@ from fastapi.testclient import TestClient
 from cadabra.api import main
 from cadabra.conversations import entrada
 from cadabra.core.config import Settings, get_settings
-from cadabra.developers import api, clientes, consumo, cuenta, entregas, firma, llaves, mensajes
+from cadabra.developers import api, bajas, clientes, consumo, cuenta, entregas, firma, llaves, mensajes
 from cadabra.developers.eventos import evento_de_prueba, eventos_para_developer
 
 MAESTRA = "maestra-de-prueba"
@@ -109,6 +109,28 @@ class MensajesFalsos:
 
     async def guardar_saliente(self, tenant_id, pnid, tel, texto, tipo, mid, metrica):
         self.salientes.append((tenant_id, pnid, tel, texto, mid, metrica))
+
+
+class BajasFalsas:
+    def __init__(self):
+        self.filas: dict[tuple[int, str, str], str] = {}   # (tenant, línea, teléfono) → origen
+
+    async def esta_de_baja(self, tenant_id, pnid, tel):
+        return (tenant_id, pnid, bajas.telefono_limpio(tel)) in self.filas
+
+    async def registrar(self, tenant_id, pnid, tel, origen, texto=""):
+        clave = (tenant_id, pnid, bajas.telefono_limpio(tel))
+        if clave in self.filas:
+            return False
+        self.filas[clave] = origen
+        return True
+
+    async def quitar(self, tenant_id, pnid, tel):
+        return self.filas.pop((tenant_id, pnid, bajas.telefono_limpio(tel)), None) is not None
+
+    async def listar(self, tenant_id, pnid):
+        return [{"linea": p, "telefono": t, "origen": o, "fecha": "2026-12-16T00:00:00Z"}
+                for (te, p, t), o in self.filas.items() if te == tenant_id and (pnid is None or p == pnid)]
 
 
 class DestinosFalsos:
@@ -247,6 +269,7 @@ def entorno(monkeypatch):
         ajustes = Settings(admin_clave="adm", firma_maestra=MAESTRA, limite_api_minuto=limite, meta_token="tok")
         estado = SimpleNamespace(llaves=LlavesFalsas(), msj=MensajesFalsos(), destinos=DestinosFalsos(),
                                  cli=ClientesFalsos(), cuentas=CuentasFalsas(), consumo=ConsumoFalso(), correos=[],
+                                 bajas=BajasFalsas(),
                                  clientes=[], redis=fakeredis.FakeRedis(server=servidor))
 
         def crear(simular):
@@ -262,6 +285,7 @@ def entorno(monkeypatch):
         app.dependency_overrides[clientes.get_repo_clientes] = lambda: estado.cli
         app.dependency_overrides[cuenta.get_repo_cuenta] = lambda: estado.cuentas
         app.dependency_overrides[consumo.get_repo_consumo] = lambda: estado.consumo
+        app.dependency_overrides[bajas.get_repo_bajas] = lambda: estado.bajas
 
         async def correo(para, asunto, cuerpo):
             estado.correos.append((para, asunto, cuerpo))
@@ -818,3 +842,97 @@ def test_traducir_sin_codigo_no_falla():
     d = errores_meta.traducir(None, 500)
     assert d["meta_codigo"] is None and "estado 500" in d["mensaje"]
     assert errores_meta.traducir({"code": "131026"}, 400)["meta_codigo"] == 131026
+
+
+# ── Baja (opt-out) de contactos ─────────────────────────────────────────────────────────────────────────────
+
+PLANTILLA = {"linea": PN, "para": "56912345678", "tipo": "plantilla", "plantilla": {"nombre": "promo", "variables": []}}
+
+
+def test_palabras_de_baja_y_alta():
+    for t in ("BAJA", "baja.", "Stop", "¡No me escriban MÁS!", "  dar de baja  ", "Desuscribirme"):
+        assert bajas.pedido_en(t) == "baja", t
+    for t in ("ALTA", "start", "Quiero recibir mensajes"):
+        assert bajas.pedido_en(t) == "alta", t
+    # Frases que solo CONTIENEN la palabra no cuentan: es conversación, no un pedido.
+    for t in ("quiero dar de baja mi pedido", "hola, stop de precios?", "", "baja " * 20, "bajar el precio"):
+        assert bajas.pedido_en(t) is None, t
+
+
+def test_plantilla_a_contacto_de_baja_se_rechaza_pero_la_respuesta_en_24h_si(entorno):
+    c, e = entorno()
+    e.bajas.filas[(4, PN, "56912345678")] = "mensaje"
+    r = c.post("/v1/messages", json=PLANTILLA, headers=_auth())
+    assert r.status_code == 409 and r.json()["detail"]["error"] == "contacto_dado_de_baja"
+    r = c.post("/v1/messages", json=PLANTILLA, headers=_auth(LLAVE_TEST))
+    assert r.status_code == 409   # también con la llave de prueba: así se nota antes de salir a producción
+    assert e.clientes == []
+    assert c.post("/v1/messages", json=TEXTO, headers=_auth()).status_code == 200   # él está conversando
+
+
+def test_la_baja_es_por_linea_y_por_empresa(entorno):
+    c, e = entorno()
+    e.bajas.filas[(4, PN_OTRO_CLIENTE, "56912345678")] = "mensaje"   # se dio de baja con OTRO cliente del developer
+    e.bajas.filas[(9, PN, "56912345678")] = "mensaje"                 # o con otra empresa
+    assert c.post("/v1/messages", json=PLANTILLA, headers=_auth()).status_code == 200
+
+
+def test_api_de_bajas_registrar_listar_y_reactivar(entorno):
+    c, e = entorno()
+    r = c.post("/v1/bajas", json={"linea": PN, "telefono": "+56 9 1234 5678"}, headers=_auth()).json()
+    assert r == {"ok": True, "nueva": True, "linea": PN, "telefono": "56912345678"}
+    assert c.post("/v1/bajas", json={"linea": PN, "telefono": "56912345678"}, headers=_auth()).json()["nueva"] is False
+    assert e.bajas.filas == {(4, PN, "56912345678"): "api"}
+    assert [b["telefono"] for b in c.get("/v1/bajas", headers=_auth()).json()["bajas"]] == ["56912345678"]
+    assert c.get(f"/v1/bajas?linea={PN_OTRO_CLIENTE}", headers=_auth()).json()["bajas"] == []
+    assert c.delete(f"/v1/bajas/{PN}/56912345678", headers=_auth()).json()["ok"] is True
+    r = c.delete(f"/v1/bajas/{PN}/56912345678", headers=_auth())
+    assert r.status_code == 404 and r.json()["detail"]["error"] == "baja_no_encontrada"
+
+
+def test_api_de_bajas_valida_linea_telefono_y_permiso(entorno):
+    c, e = entorno()
+    assert c.post("/v1/bajas", json={"linea": PN_AJENO, "telefono": "56912345678"}, headers=_auth()).status_code == 404
+    assert c.get(f"/v1/bajas?linea={PN_AJENO}", headers=_auth()).status_code == 404
+    assert c.post("/v1/bajas", json={"linea": PN_AGENTE, "telefono": "56912345678"}, headers=_auth()).status_code == 409
+    r = c.post("/v1/bajas", json={"linea": PN, "telefono": "abc-def-ghi"}, headers=_auth())
+    assert r.status_code == 422 and r.json()["detail"]["error"] == "telefono_invalido"
+    assert c.get("/v1/bajas", headers=_auth(LLAVE_SOLO_MEDIA)).status_code == 403
+    assert c.get("/v1/bajas").status_code == 401
+    assert e.bajas.filas == {}
+
+
+def _dep_bajas(entregados, repo):
+    async def entregar(t, p, ev):
+        entregados.append(ev)
+    return entrada.Dependencias(buzon=None, redis=fakeredis.FakeAsyncRedis(), settings=Settings(modo_ensayo=True),
+                                whatsapp=None, n8n=None, agendar_turno=None, leer_medio=None,
+                                entregar_a_developer=entregar, bajas=repo)
+
+
+async def test_contacto_escribe_baja_y_luego_alta(monkeypatch):
+    monkeypatch.setattr(entrada, "sesion_sin_tenant", _sesion_falsa({PN: "webhook"}))
+    entregados, repo = [], BajasFalsas()
+    dep = _dep_bajas(entregados, repo)
+    texto = lambda mid, t: _evento_meta(messages=[{"id": mid, "from": "56912345678", "type": "text",  # noqa: E731
+                                                   "text": {"body": t}}])
+    await entrada.procesar_evento(texto("w1", "BAJA"), dep)
+    assert [x["evento"] for x in entregados] == ["mensaje.recibido", "contacto.baja"]   # el mensaje igual llega
+    assert entregados[1]["contacto"]["telefono"] == "56912345678" and entregados[1]["origen"] == "mensaje"
+    assert repo.filas == {(4, PN, "56912345678"): "mensaje"}
+    await entrada.procesar_evento(texto("w2", "stop"), dep)   # ya estaba de baja: no se repite el aviso
+    assert [x["evento"] for x in entregados][-1] == "mensaje.recibido"
+    await entrada.procesar_evento(texto("w3", "Alta"), dep)
+    assert entregados[-1]["evento"] == "contacto.alta" and repo.filas == {}
+
+
+async def test_si_falla_la_base_de_bajas_el_mensaje_igual_se_entrega(monkeypatch):
+    monkeypatch.setattr(entrada, "sesion_sin_tenant", _sesion_falsa({PN: "webhook"}))
+
+    class Rota(BajasFalsas):
+        async def registrar(self, *a, **k):
+            raise RuntimeError("base caída")
+    entregados = []
+    await entrada.procesar_evento(_evento_meta(messages=[{"id": "w1", "from": "569", "type": "text",
+                                                          "text": {"body": "BAJA"}}]), _dep_bajas(entregados, Rota()))
+    assert [x["evento"] for x in entregados] == ["mensaje.recibido"]

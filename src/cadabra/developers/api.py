@@ -14,6 +14,9 @@ Con API key (Authorization: Bearer cbr_live_… / cbr_test_…):
   POST /v1/clientes                               crea un cliente (con tu id_externo; repetirlo no duplica)
   GET  /v1/clientes[?id_externo=] · /{id}          clientes con su número y estado (pendiente/conectado)
   POST /v1/clientes/{id}/enlace                   enlace para que ese cliente conecte su WhatsApp (7 días, 1 uso)
+  GET  /v1/bajas[?linea=]                         contactos que pidieron no recibir más mensajes (ver bajas.py)
+  POST /v1/bajas                                  registrar una baja que el contacto pidió por otro canal
+  DELETE /v1/bajas/{linea}/{telefono}             reactivar a un contacto (solo si volvió a aceptar)
 
 Prueba gratis (14 días, 1 número; ver cuenta.py): /v1/ping informa "cuenta"; con la prueba vencida, /v1/messages,
 /v1/clientes y el enlace responden 402 prueba_vencida, y no se entregan avisos. Con 1.000 enviados en la prueba,
@@ -37,7 +40,7 @@ from pydantic import BaseModel, Field
 
 from cadabra.administration.lineas import autorizar
 from cadabra.core.config import Settings, get_settings
-from cadabra.developers import clientes, consumo, cuenta, entregas, errores_meta
+from cadabra.developers import bajas, clientes, consumo, cuenta, entregas, errores_meta
 from cadabra.developers.eventos import evento_de_prueba
 from cadabra.developers.firma import secreto_destino
 from cadabra.developers.llaves import Llave, RepoLlaves, generar, get_repo_llaves, requiere
@@ -143,6 +146,7 @@ async def enviar_mensaje(
     crear_cliente: Annotated[Any, Depends(get_cliente_whatsapp)],
     repo_cuenta: Annotated[cuenta.RepoCuenta, Depends(cuenta.get_repo_cuenta)],
     repo_consumo: Annotated[consumo.RepoConsumo, Depends(consumo.get_repo_consumo)],
+    repo_bajas: Annotated[bajas.RepoBajas, Depends(bajas.get_repo_bajas)],
     correo: Annotated[consumo.Correo, Depends(get_correo)],
     settings: Annotated[Settings, Depends(get_settings)],
     tareas: BackgroundTasks,
@@ -150,6 +154,10 @@ async def enviar_mensaje(
     """Envía un mensaje por WhatsApp. Fuera de las 24 h desde el último mensaje del cliente, solo plantillas."""
     c = await _cuenta_vigente(repo_cuenta, llave.tenant_id)
     await _linea_webhook(repo, llave, mensaje.linea)
+    if mensaje.tipo == "plantilla" and await repo_bajas.esta_de_baja(llave.tenant_id, mensaje.linea, mensaje.para):
+        raise _error(409, "contacto_dado_de_baja",
+                     "Este contacto pidió no recibir más mensajes en este número: no se le pueden enviar plantillas. "
+                     "Si vuelve a escribir, puedes responderle dentro de las 24 h")
     if mensaje.tipo != "plantilla" and not dentro_de_ventana(await repo.ultimo_entrante(llave.tenant_id, mensaje.linea, mensaje.para)):
         raise _error(422, "fuera_de_ventana",
                      "Pasaron más de 24 h desde el último mensaje de este cliente (o nunca escribió): "
@@ -182,6 +190,60 @@ async def enviar_mensaje(
             tareas.add_task(consumo.avisar, repo_consumo, correo, settings, llave.tenant_id, mensaje.linea, nivel,
                             enviados + 1, mes)
     return {"ok": True, "mensaje_id": mid, "simulado": simulado}
+
+
+class Baja(BaseModel):
+    linea: str = Field(min_length=5, max_length=40)
+    telefono: str = Field(min_length=6, max_length=25)
+
+
+def _telefono_valido(tel: str) -> str:
+    limpio = bajas.telefono_limpio(tel)
+    if not 6 <= len(limpio) <= 20:
+        raise _error(422, "telefono_invalido", "El teléfono debe tener entre 6 y 20 dígitos, con código de país")
+    return limpio
+
+
+@router.get("/bajas")
+async def listar_bajas(
+    llave: Annotated[Llave, Depends(requiere("messages:send"))],
+    repo: Annotated[RepoMensajes, Depends(get_repo_mensajes)],
+    repo_bajas: Annotated[bajas.RepoBajas, Depends(bajas.get_repo_bajas)],
+    linea: Annotated[str | None, Query(max_length=40)] = None,
+) -> dict[str, Any]:
+    """Contactos dados de baja (los más recientes primero, hasta 1.000). Con ?linea= solo los de ese número."""
+    if linea:
+        await _linea_webhook(repo, llave, linea)
+    return {"bajas": await repo_bajas.listar(llave.tenant_id, linea)}
+
+
+@router.post("/bajas")
+async def registrar_baja(
+    baja: Baja,
+    llave: Annotated[Llave, Depends(requiere("messages:send"))],
+    repo: Annotated[RepoMensajes, Depends(get_repo_mensajes)],
+    repo_bajas: Annotated[bajas.RepoBajas, Depends(bajas.get_repo_bajas)],
+) -> dict[str, Any]:
+    """Registra la baja de un contacto que la pidió por otro canal (correo, llamada, tu web…)."""
+    await _linea_webhook(repo, llave, baja.linea)
+    tel = _telefono_valido(baja.telefono)
+    nueva = await repo_bajas.registrar(llave.tenant_id, baja.linea, tel, "api")
+    return {"ok": True, "nueva": nueva, "linea": baja.linea, "telefono": tel}
+
+
+@router.delete("/bajas/{linea}/{telefono}")
+async def reactivar_contacto(
+    linea: str, telefono: str,
+    llave: Annotated[Llave, Depends(requiere("messages:send"))],
+    repo: Annotated[RepoMensajes, Depends(get_repo_mensajes)],
+    repo_bajas: Annotated[bajas.RepoBajas, Depends(bajas.get_repo_bajas)],
+) -> dict[str, Any]:
+    """Quita la baja. Úsalo SOLO si el contacto volvió a aceptar recibir mensajes."""
+    await _linea_webhook(repo, llave, linea)
+    tel = _telefono_valido(telefono)
+    if not await repo_bajas.quitar(llave.tenant_id, linea, tel):
+        raise _error(404, "baja_no_encontrada", "Ese contacto no estaba dado de baja en ese número")
+    return {"ok": True, "linea": linea, "telefono": tel}
 
 
 @router.get("/media/{media_id}")
