@@ -56,6 +56,11 @@ class Settings(BaseSettings):
     modelo_puntaje: str = "gpt-4o-mini"            # clasificador del puntaje del lead (igual que n8n)
     modelo_audio: str = "whisper-1"                # notas de voz (igual que n8n)
     modelo_vision: str = "gpt-4o"                  # lectura de fotos (igual que n8n)
+    # Filtro de alcance (conversations/alcance.py): ¿el documento o la foto del cliente tiene relación con el negocio?
+    # "apagado" | "registrar" (clasifica y anota en el registro de la ejecución, sin bloquear) | "activo" (bloquea lo ajeno).
+    filtro_alcance: Literal["apagado", "registrar", "activo"] = "registrar"
+    modelo_alcance: str = "gpt-4o-mini"
+    alcance_timeout_segundos: float = 12.0
 
     # n8n: integraciones que siguen allá (Calendar, alerta al vendedor, contador, coexistencia)
     n8n_url: str = "https://appcadabra-cadabra-project.jmyxxj.easypanel.host"

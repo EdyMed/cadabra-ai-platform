@@ -28,6 +28,10 @@ from cadabra.messaging.media import Archivo
 log = logging.getLogger(__name__)
 
 TIPOS = {"audio", "image", "document"}
+# Cómo empiezan los textos de texto_imagen / texto_documento: el filtro de alcance (alcance.py) los usa para saber si un turno
+# trae un archivo (tests/test_filtro_alcance.py comprueba que no se desincronicen).
+PREFIJO_IMAGEN = "[El cliente envió una IMAGEN."
+PREFIJO_DOCUMENTO = "[El cliente envió un DOCUMENTO ("
 
 # Un PDF o un .docx de un cliente es una entrada hostil posible (auditoría P-15). Medido: 5.000 páginas en blanco (613 KB) bloqueaban
 # el worker 4,2 s y el tope de descarga (25 MB) permitía minutos. Ahora se lee en un proceso aparte (conversations/
@@ -54,6 +58,11 @@ INSTRUCCION_IMAGEN = (
     "ítems y cantidades. Describe solo lo que se ve: no opines si se relaciona con el negocio ni menciones rubros o "
     "productos que no aparezcan en la imagen."
 )
+
+
+def trae_archivo(texto: str) -> bool:
+    """¿El turno incluye una imagen o un documento ya convertidos a texto?"""
+    return PREFIJO_IMAGEN in (texto or "") or PREFIJO_DOCUMENTO in (texto or "")
 
 
 @dataclass(frozen=True)

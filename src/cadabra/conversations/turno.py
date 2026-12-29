@@ -19,7 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from cadabra.agents.agente import ResultadoAgente, responder
 from cadabra.agents.contexto import cargar_contexto
-from cadabra.conversations import post_turno
+from cadabra.conversations import alcance, post_turno
 from cadabra.conversations.buzon import Buzon
 from cadabra.core.config import Settings
 from cadabra.db.session import sesion_tenant
@@ -69,6 +69,7 @@ async def _atender(tenant_id: int, conversacion: str, message_id: str, texto: st
                    settings: Settings, whatsapp: ClienteWhatsApp, n8n: ClienteN8n) -> None:
     _, phone_number_id, telefono = conversacion.split(":", 2)
     inicio = time.monotonic()
+    bloqueado = False
 
     async with sesion_tenant(tenant_id) as sesion:
         ctx = await cargar_contexto(sesion, phone_number_id, telefono, texto)
@@ -79,19 +80,32 @@ async def _atender(tenant_id: int, conversacion: str, message_id: str, texto: st
         if not ctx.configurado:
             respuesta = AVISO_SIN_CONFIGURAR
         else:
-            entorno = EntornoHerramienta(ctx=ctx, sesion=sesion, whatsapp=whatsapp, ensayo=settings.modo_ensayo)
-            resultado = await responder(ctx, entorno, settings)
-            respuesta = resultado.respuesta
-            if not resultado.error:
+            decision = await alcance.evaluar(ctx, settings)
+            if decision.bloquear:
+                # Un archivo que no se relaciona con el negocio: responde el sistema, el agente ni lo ve, no se crea un
+                # lead y el contenido del archivo no se guarda (en su lugar queda una nota).
+                bloqueado = True
+                respuesta = alcance.mensaje_fuera_de_alcance(ctx)
+                resultado = alcance.resultado_bloqueado(respuesta, decision, settings)
                 if not settings.modo_ensayo:
-                    await _guardar_turno(sesion, ctx.empresa, telefono, texto, message_id, respuesta)
-                post = await post_turno.en_la_base(sesion, ctx, respuesta, settings)
-            await _registrar(sesion, tenant_id, resultado, post, texto, int((time.monotonic() - inicio) * 1000))
+                    await _guardar_turno(sesion, ctx.empresa, telefono, alcance.TEXTO_HISTORIAL, message_id, respuesta)
+                await _registrar(sesion, tenant_id, resultado, None, alcance.TEXTO_HISTORIAL,
+                                 int((time.monotonic() - inicio) * 1000))
+            else:
+                entorno = EntornoHerramienta(ctx=ctx, sesion=sesion, whatsapp=whatsapp, ensayo=settings.modo_ensayo)
+                resultado = await responder(ctx, entorno, settings)
+                alcance.anotar(resultado, decision, settings)
+                respuesta = resultado.respuesta
+                if not resultado.error:
+                    if not settings.modo_ensayo:
+                        await _guardar_turno(sesion, ctx.empresa, telefono, texto, message_id, respuesta)
+                    post = await post_turno.en_la_base(sesion, ctx, respuesta, settings)
+                await _registrar(sesion, tenant_id, resultado, post, texto, int((time.monotonic() - inicio) * 1000))
 
     # Fuera de la transacción: lo escrito en la base ya quedó confirmado aunque un envío falle.
     if respuesta:
         await whatsapp.enviar_texto(phone_number_id, telefono, respuesta)
-        if resultado is not None:
+        if resultado is not None and not bloqueado:   # lo que el filtro rechaza no cuenta como conversación del plan
             await n8n.contar_conversacion(ctx.empresa, telefono)
     if post is not None:
         await post_turno.hacia_afuera(post, ctx, n8n, whatsapp)
