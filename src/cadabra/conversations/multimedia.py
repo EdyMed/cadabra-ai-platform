@@ -29,18 +29,19 @@ log = logging.getLogger(__name__)
 
 TIPOS = {"audio", "image", "document"}
 
-# Un PDF de un cliente es una entrada hostil posible (auditoría P-15). Medido: 5.000 páginas en blanco (613 KB) bloqueaban
+# Un PDF o un .docx de un cliente es una entrada hostil posible (auditoría P-15). Medido: 5.000 páginas en blanco (613 KB) bloqueaban
 # el worker 4,2 s y el tope de descarga (25 MB) permitía minutos. Ahora se lee en un proceso aparte (conversations/
 # leer_pdf.py) con tamaño máximo, plazo (se mata al vencer), pocas lecturas a la vez y sin las claves del servicio.
-MAX_BYTES_PDF = 5 * 1024 * 1024
+MAX_BYTES_PDF = 5 * 1024 * 1024        # también para .docx
 TIMEOUT_PDF_SEGUNDOS = 15.0
 MAX_SALIDA_PDF = 4 * MAX_TEXTO_PDF        # bytes que se aceptan del proceso lector
 LECTURAS_PDF_A_LA_VEZ = 2
 _RAIZ_PAQUETE = Path(__file__).resolve().parents[2]      # carpeta que contiene el paquete cadabra
 _COMANDO_LECTOR = [sys.executable, "-m", "cadabra.conversations.leer_pdf"]
+_COMANDO_DOCX = [sys.executable, "-m", "cadabra.conversations.leer_docx"]
 _cupos: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore]" = weakref.WeakKeyDictionary()
 
-AVISO_OTROS = ("Por ahora puedo leer texto, notas de voz, fotos y PDF 🙌. Ese tipo de mensaje no lo puedo procesar; "
+AVISO_OTROS = ("Por ahora puedo leer texto, notas de voz, fotos, PDF y documentos de Word 🙌. Ese tipo de mensaje no lo puedo procesar; "
                "cuéntame por texto o mándame una foto y te ayudo.")
 
 # Instrucción neutral, válida para cualquier empresa. La de n8n nombraba los productos de la panadería y el modelo
@@ -95,8 +96,8 @@ def _cupo() -> asyncio.Semaphore:
     return _cupos[bucle]
 
 
-async def _leer_en_proceso_aparte(contenido: bytes) -> str:
-    """Corre leer_pdf en otro proceso y junta el texto a medida que llega, página por página.
+async def _leer_en_proceso_aparte(contenido: bytes, comando: list[str] | None = None) -> str:
+    """Corre leer_pdf (o el `comando` dado, p. ej. leer_docx) en otro proceso y junta el texto a medida que llega, página por página.
 
     Si pasa del plazo (o el turno se cancela) el proceso se mata; si ya había entregado texto, se usa ese texto parcial
     (una página puede tardar segundos); si no había entregado nada, es TimeoutError. Sin variables CADABRA_* ni OPENAI*
@@ -104,7 +105,7 @@ async def _leer_en_proceso_aparte(contenido: bytes) -> str:
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("CADABRA_", "OPENAI"))}
     env["PYTHONPATH"] = os.pathsep.join(p for p in (str(_RAIZ_PAQUETE), env.get("PYTHONPATH", "")) if p)
     proceso = await asyncio.create_subprocess_exec(
-        *_COMANDO_LECTOR,
+        *(comando or _COMANDO_LECTOR),
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, env=env)
     partes: list[bytes] = []
 
@@ -143,18 +144,29 @@ async def _leer_en_proceso_aparte(contenido: bytes) -> str:
     return texto
 
 
-async def _contenido_pdf(archivo: Archivo, filename: str) -> str:
-    """Texto del PDF; vacío si no es PDF, si pesa demasiado o si tarda más del plazo."""
-    if not _es_pdf(archivo, filename):
+def _es_docx(archivo: Archivo, filename: str) -> bool:
+    return "wordprocessingml.document" in archivo.mime.lower() or filename.lower().endswith(".docx")
+
+
+async def _contenido_documento(archivo: Archivo, filename: str) -> str:
+    """Texto del PDF o del .docx; vacío si es otro tipo de archivo, si pesa demasiado o si tarda más del plazo."""
+    if _es_pdf(archivo, filename):
+        comando = None
+    elif _es_docx(archivo, filename):
+        comando = _COMANDO_DOCX
+    else:
         return ""
     if len(archivo.contenido) > MAX_BYTES_PDF:
-        log.warning("PDF demasiado grande: no se lee", extra={"datos": {"bytes": len(archivo.contenido)}})
+        log.warning("documento demasiado grande: no se lee", extra={"datos": {"bytes": len(archivo.contenido)}})
         return ""
     async with _cupo():
         try:
-            return await _leer_en_proceso_aparte(archivo.contenido)
+            if comando is None:
+                return await _leer_en_proceso_aparte(archivo.contenido)
+            return await _leer_en_proceso_aparte(archivo.contenido, comando)
         except TimeoutError:
-            log.warning("PDF tardó demasiado en leerse: se descarta", extra={"datos": {"bytes": len(archivo.contenido)}})
+            log.warning("documento tardó demasiado en leerse: se descarta",
+                        extra={"datos": {"bytes": len(archivo.contenido)}})
             return ""
 
 
@@ -195,7 +207,7 @@ async def a_texto(medio: Medio, archivo: Archivo | None, cliente: AsyncOpenAI,
         if archivo is not None and medio.tipo == "image":
             return texto_imagen(await leer_imagen(archivo, medio.caption, cliente, modelo_vision), medio.caption)
         if archivo is not None and medio.tipo == "document":
-            contenido = await _contenido_pdf(archivo, medio.filename)
+            contenido = await _contenido_documento(archivo, medio.filename)
             return texto_documento(contenido, medio.filename, medio.caption)
     except Exception:  # un archivo ilegible no debe dejar al cliente sin respuesta
         log.exception("no se pudo leer el archivo del cliente", extra={"datos": {"tipo": medio.tipo}})

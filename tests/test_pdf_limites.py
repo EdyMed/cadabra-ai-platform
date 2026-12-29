@@ -182,7 +182,7 @@ async def test_a_lo_mas_dos_lecturas_a_la_vez(monkeypatch):
 
     monkeypatch.setattr(multimedia, "_leer_en_proceso_aparte", lectura)
     _, archivo = _doc(b"%PDF-1.4")
-    await asyncio.gather(*(multimedia._contenido_pdf(archivo, "x.pdf") for _ in range(6)))
+    await asyncio.gather(*(multimedia._contenido_documento(archivo, "x.pdf") for _ in range(6)))
     assert maximo == multimedia.LECTURAS_PDF_A_LA_VEZ == 2
 
 
