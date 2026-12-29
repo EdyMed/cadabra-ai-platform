@@ -23,6 +23,9 @@ class DedupeEnMemoria:
         self.vistos.add(message_id)
         return True
 
+    async def olvidar(self, message_ids: list[str]) -> None:
+        self.vistos -= set(message_ids)
+
 
 class RuteoFijo:
     """Línea '1' en código; cualquier otra en n8n."""

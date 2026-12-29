@@ -36,7 +36,19 @@ class ContextoTurno:
     def historial_texto(self) -> str:
         if not self.historial:
             return "(sin historial previo)"
-        return "\n".join(f"{h['role']}: {h['content']}" for h in self.historial)
+        return "\n".join(_entrada_historial(h) for h in self.historial)
+
+
+MAX_MENSAJE_HISTORIAL = 2000   # caracteres por mensaje del historial que entran al prompt
+
+
+def _entrada_historial(h: dict[str, str]) -> str:
+    """Un mensaje del historial como "rol: texto". Las líneas de continuación van con sangría: así un cliente no puede
+    escribir una línea que parezca empezar un mensaje "assistant:" o "sistema:" dentro del prompt (auditoría H-19)."""
+    texto = str(h["content"]).replace("\r\n", "\n").replace("\r", "\n")
+    if len(texto) > MAX_MENSAJE_HISTORIAL:
+        texto = texto[:MAX_MENSAJE_HISTORIAL] + "…"
+    return f"{h['role']}: " + texto.replace("\n", "\n    ")
 
 
 SQL_EMPRESA = text("""

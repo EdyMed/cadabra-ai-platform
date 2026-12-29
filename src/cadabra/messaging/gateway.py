@@ -21,6 +21,10 @@ from cadabra.messaging.ruteo import Ruteo, reenviar_a_n8n
 log = logging.getLogger(__name__)
 router = APIRouter(prefix="/webhooks/whatsapp", tags=["whatsapp"])
 
+# Meta documenta cuerpos de hasta unos 3 MB (historial de coexistencia). Se corta antes de leer todo y antes de validar
+# la firma, para que quien no es Meta no pueda llenar la memoria (auditoría P-04).
+MAX_CUERPO_BYTES = 4 * 1024 * 1024
+
 Encolador = Callable[[dict[str, Any]], Awaitable[None]]
 Reenviador = Callable[[bytes, str], Awaitable[bool]]
 
@@ -51,6 +55,21 @@ def get_reenviador(settings: Annotated[Settings, Depends(get_settings)]) -> Reen
     return reenviar
 
 
+async def _leer_cuerpo(request: Request) -> bytes | None:
+    """El cuerpo crudo, o None si supera MAX_CUERPO_BYTES (se deja de leer apenas se pasa)."""
+    declarado = request.headers.get("content-length", "")
+    if declarado.isdigit() and int(declarado) > MAX_CUERPO_BYTES:
+        return None
+    partes: list[bytes] = []
+    total = 0
+    async for trozo in request.stream():
+        total += len(trozo)
+        if total > MAX_CUERPO_BYTES:
+            return None
+        partes.append(trozo)
+    return b"".join(partes)
+
+
 @router.get("")
 def verificar(
     settings: Annotated[Settings, Depends(get_settings)],
@@ -73,7 +92,10 @@ async def recibir(
     ruteo: Annotated[Ruteo, Depends(get_ruteo)],
     reenviar: Annotated[Reenviador, Depends(get_reenviador)],
 ) -> Response:
-    cuerpo = await request.body()
+    cuerpo = await _leer_cuerpo(request)
+    if cuerpo is None:
+        log.warning("webhook demasiado grande descartado")
+        return Response(status_code=413)
     firma = request.headers.get("x-hub-signature-256")
     if not firma_valida(cuerpo, firma, settings.meta_app_secret.get_secret_value()):
         log.warning("webhook con firma inválida")
@@ -93,5 +115,10 @@ async def recibir(
         log.info("webhook duplicado descartado", extra={"datos": {"message_ids": ids}})
         return Response(status_code=200)
 
-    await encolar(evento)
+    try:
+        await encolar(evento)
+    except Exception:
+        # Si no quedó en la cola, el reintento de Meta no debe descartarse como duplicado (auditoría P-11).
+        await dedupe.olvidar(nuevos)
+        raise
     return Response(status_code=200)

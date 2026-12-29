@@ -4,6 +4,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
+from fastapi.openapi.utils import get_openapi
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
 
@@ -30,12 +31,29 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         await app.state.redis.aclose()
 
 
+def _es_ruta_admin(ruta: str) -> bool:
+    return ruta.startswith("/v1/admin/") or ruta == "/v1/lineas" or ruta.endswith("/motor")
+
+
+def _openapi_publico(app: FastAPI) -> None:
+    """/docs es la documentación para developers (ejemplos/MANUAL.md): se queda, pero sin las rutas de Cadabra."""
+    def openapi() -> dict[str, object]:
+        if app.openapi_schema is None:
+            esquema = get_openapi(title=app.title, version=app.version, routes=app.routes)
+            esquema["paths"] = {r: d for r, d in esquema["paths"].items() if not _es_ruta_admin(r)}
+            app.openapi_schema = esquema
+        return app.openapi_schema
+
+    app.openapi = openapi  # type: ignore[method-assign]
+
+
 def create_app() -> FastAPI:
     configurar_logs(get_settings().log_level)
     app = FastAPI(title="Cadabra AI Platform", version="0.1.0", lifespan=lifespan)
     app.include_router(gateway.router)
     app.include_router(lineas.router)
     app.include_router(developers.router)
+    _openapi_publico(app)
 
     @app.get("/healthz", tags=["operación"])
     async def healthz() -> dict[str, object]:

@@ -4,7 +4,7 @@ En n8n, crm_guardar_lead llamaba al webhook "CRM Upsert" y crm_actualizar_estado
 filtrar empresa. Aquí ambas hacen el mismo upsert directo y quedan limitadas al contacto del turno.
 """
 import re
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 from sqlalchemy import text
@@ -17,22 +17,32 @@ ESTADOS = ", ".join(FIJAS)   # + las etapas propias de la empresa, que el modelo
 
 
 class DatosLead(BaseModel):
-    nombre: str | None = Field(default=None, description="nombre de la persona SOLO si lo dijo en la conversación")
-    nombre_negocio: str | None = Field(default=None, description="nombre del local/negocio")
+    nombre: str | None = Field(default=None, max_length=80,
+                               description="nombre de la persona SOLO si lo dijo en la conversación")
+    nombre_negocio: str | None = Field(default=None, max_length=120, description="nombre del local/negocio")
     producto_interes: str | None = Field(
-        default=None, description="categoría de interés del negocio (ver instrucciones) u Otro"
+        default=None, max_length=80, description="categoría de interés del negocio (ver instrucciones) u Otro"
     )
-    estado_crm: str | None = Field(default=None, description="estado del embudo, valor exacto con tildes")
-    comuna: str | None = Field(default=None, description="comuna del cliente")
+    estado_crm: str | None = Field(default=None, max_length=80,
+                                   description="estado del embudo, valor exacto con tildes")
+    comuna: str | None = Field(default=None, max_length=80, description="comuna del cliente")
+
+
+# Campos que el modelo solo puede escribir cuando habla con el dueño: a un cliente (o a alguien que se hace pasar
+# por uno con una inyección de prompt) no se le deja fijar condiciones comerciales ni asignaciones (auditoría P-02).
+RESERVADOS_OWNER = ("vendedor_asignado", "condicion_pago", "estado_agendamiento")
 
 
 class CambioEstado(BaseModel):
-    nombre: str | None = Field(default=None, description="nombre de la persona de contacto")
-    nombre_negocio: str | None = Field(default=None, description="nombre del local/negocio")
-    estado_crm: str | None = Field(default=None, description="nuevo estado del embudo, valor exacto")
-    vendedor_asignado: str | None = Field(default=None, description="Vendedor 1 / Vendedor 2")
-    condicion_pago: str | None = Field(default=None, description="Efectivo/Cheque/Crédito 7d")
-    estado_agendamiento: str | None = Field(default=None, description="Pendiente/Confirmado/Cancelado")
+    nombre: str | None = Field(default=None, max_length=80, description="nombre de la persona de contacto")
+    nombre_negocio: str | None = Field(default=None, max_length=120, description="nombre del local/negocio")
+    estado_crm: str | None = Field(default=None, max_length=80, description="nuevo estado del embudo, valor exacto")
+    vendedor_asignado: str | None = Field(default=None, max_length=60,
+                                          description="Vendedor 1 / Vendedor 2 (solo con el dueño)")
+    condicion_pago: Literal["Efectivo", "Cheque", "Crédito 7d"] | None = Field(
+        default=None, description="Efectivo/Cheque/Crédito 7d (solo con el dueño)")
+    estado_agendamiento: Literal["Pendiente", "Confirmado", "Cancelado"] | None = Field(
+        default=None, description="Pendiente/Confirmado/Cancelado (solo con el dueño)")
     bot_activo: bool | None = Field(
         default=None, description="true o false: pon false SOLO para pasar la conversación a un humano/vendedor"
     )
@@ -107,7 +117,19 @@ async def guardar_lead(entorno: EntornoHerramienta, args: DatosLead) -> dict[str
 
 async def actualizar_estado(entorno: EntornoHerramienta, args: CambioEstado) -> dict[str, Any]:
     # record_id se acepta por compatibilidad con el prompt, pero no decide qué lead se toca.
-    return await upsert_lead(entorno, args.model_dump(exclude={"record_id"}))
+    campos = args.model_dump(exclude={"record_id"})
+    descartados: list[str] = []
+    if entorno.ctx.rol != "owner":
+        descartados = [k for k in RESERVADOS_OWNER if campos.get(k) is not None]
+        if campos.get("bot_activo") is True:   # un cliente solo puede pasar a un humano, no volver a encender el bot
+            descartados.append("bot_activo")
+        for k in descartados:
+            campos[k] = None
+    resultado = await upsert_lead(entorno, campos)
+    if descartados:
+        nota = f"No se guardó {', '.join(descartados)}: ese dato lo define el equipo, no el cliente."
+        resultado = {**resultado, "aviso": f"{resultado['aviso']} {nota}" if resultado.get("aviso") else nota}
+    return resultado
 
 
 CRM_GUARDAR_LEAD = Herramienta(

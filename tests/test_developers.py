@@ -431,6 +431,7 @@ def test_media_solo_de_la_propia_empresa(entorno):
         mensajes.clave_media("M2"), "4")
     r = c.get("/v1/media/M2", headers=_auth())
     assert r.status_code == 200 and r.content == b"JPEG" and r.headers["content-type"] == "image/jpeg"
+    assert r.headers["x-content-type-options"] == "nosniff" and r.headers["content-disposition"] == "attachment"
 
 
 # ── Entregas ────────────────────────────────────────────────────────────────────────────────────────────────

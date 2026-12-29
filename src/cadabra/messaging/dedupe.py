@@ -13,3 +13,8 @@ class Dedupe:
 
     async def es_nuevo(self, message_id: str) -> bool:
         return bool(await self._redis.set(PREFIJO + message_id, 1, nx=True, ex=self._ttl))
+
+    async def olvidar(self, message_ids: list[str]) -> None:
+        """Quita las marcas de estos ids (el evento no llegó a la cola: que el reintento de Meta sí se procese)."""
+        if message_ids:
+            await self._redis.delete(*[PREFIJO + i for i in message_ids])

@@ -261,7 +261,8 @@ async def descargar_media(
     except Exception:
         log.exception("no se pudo descargar el archivo desde Meta")
         raise _error(502, "media_no_disponible", "WhatsApp no entregó el archivo; reintenta en unos segundos") from None
-    return Response(archivo.contenido, media_type=archivo.mime or "application/octet-stream")
+    return Response(archivo.contenido, media_type=archivo.mime or "application/octet-stream",
+                    headers={"X-Content-Type-Options": "nosniff", "Content-Disposition": "attachment"})
 
 
 class ConfigWebhook(BaseModel):

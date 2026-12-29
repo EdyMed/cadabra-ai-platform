@@ -59,7 +59,10 @@ async def problema_url(url: str) -> str | None:
     except OSError:
         return f"No se encontró el dominio {partes.hostname}"
     for info in infos:
-        ip = ipaddress.ip_address(info[4][0])
+        try:
+            ip = ipaddress.ip_address(str(info[4][0]).split("%")[0])   # fe80::1%eth0 → sin el scope
+        except ValueError:
+            return "La URL apunta a una dirección que no se pudo validar"
         if not ip.is_global:
             return "La URL apunta a una dirección privada o local; debe ser una dirección pública de internet"
     return None

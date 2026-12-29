@@ -89,6 +89,12 @@ def negocio_configurado(config: dict[str, Any]) -> bool:
     return config.get("configurado") is not False and bool(_texto((config.get("negocio") or {}).get("descripcion"), ""))
 
 
+def _dato(valor: Any) -> str:
+    """Un dato de la ficha en una sola línea y acotado: lo escribió el cliente y entra al prompt (auditoría H-19)."""
+    texto = " ".join(str(valor).split())
+    return texto if len(texto) <= 120 else texto[:120] + "…"
+
+
 def ficha_cliente(lead: dict[str, Any] | None) -> str:
     """Lo que el CRM sabe del contacto, en líneas "- Campo: valor"."""
     if not lead:
@@ -110,7 +116,7 @@ def ficha_cliente(lead: dict[str, Any] | None) -> str:
         ("Comuna", v(lead.get("comuna"))), ("Vendedor asignado", v(lead.get("vendedor"))),
         ("Cita", cita), ("Cliente desde", v(lead.get("desde"))),
     ]
-    lineas = [f"- {k}: {x}" for k, x in filas if x]
+    lineas = [f"- {k}: {_dato(x)}" for k, x in filas if x]
     return "\n".join(lineas) if lineas else "(Ficha en el CRM sin datos todavía.)"
 
 
