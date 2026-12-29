@@ -1,6 +1,7 @@
 """Auditoría P-15: un PDF de un cliente no puede congelar al worker ni gastar sin límite."""
 import asyncio
 import io
+import sys
 import time
 
 import pytest
@@ -139,6 +140,33 @@ async def test_si_tarda_demasiado_se_mata_el_proceso_y_el_turno_sigue(monkeypatc
     assert "no pude extraer texto" in texto                    # el turno sigue con el texto de respaldo
     assert latidos >= 20                                       # el bucle de eventos nunca se detuvo
     assert len(procesos) == 1 and procesos[0].returncode is not None   # y el proceso fue terminado, no quedó corriendo
+
+
+async def test_si_vence_el_plazo_se_usa_el_texto_de_las_paginas_ya_leidas(monkeypatch):
+    """Una página puede tardar segundos (una boleta con código de barras, ~3 s): no se tira lo ya leído."""
+    lector = ("import sys, time; sys.stdin.buffer.read(); sys.stdout.write('pagina uno: 20 empanadas\\n'); "
+              "sys.stdout.flush(); time.sleep(60)")
+    monkeypatch.setattr(multimedia, "_COMANDO_LECTOR", [sys.executable, "-c", lector])
+    monkeypatch.setattr(multimedia, "TIMEOUT_PDF_SEGUNDOS", 1.5)
+    procesos = []
+    original = asyncio.create_subprocess_exec
+
+    async def espiar(*args, **kwargs):
+        p = await original(*args, **kwargs)
+        procesos.append(p)
+        return p
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", espiar)
+    inicio = time.perf_counter()
+    texto = await _leer(b"%PDF-1.4")
+    assert time.perf_counter() - inicio < 5
+    assert "pagina uno: 20 empanadas" in texto                      # lo leído hasta el plazo se conserva
+    assert procesos[0].returncode is not None                       # y el proceso fue terminado
+
+
+async def test_si_el_proceso_falla_sin_entregar_nada_cae_al_respaldo(monkeypatch):
+    monkeypatch.setattr(multimedia, "_COMANDO_LECTOR", [sys.executable, "-c", "import sys; sys.exit(3)"])
+    assert "no pude extraer texto" in await _leer(b"%PDF-1.4")
 
 
 async def test_a_lo_mas_dos_lecturas_a_la_vez(monkeypatch):

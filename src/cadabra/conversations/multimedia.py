@@ -22,6 +22,7 @@ from pathlib import Path
 
 from openai import AsyncOpenAI
 
+from cadabra.conversations.leer_pdf import MAX_TEXTO_PDF
 from cadabra.messaging.media import Archivo
 
 log = logging.getLogger(__name__)
@@ -32,9 +33,11 @@ TIPOS = {"audio", "image", "document"}
 # el worker 4,2 s y el tope de descarga (25 MB) permitía minutos. Ahora se lee en un proceso aparte (conversations/
 # leer_pdf.py) con tamaño máximo, plazo (se mata al vencer), pocas lecturas a la vez y sin las claves del servicio.
 MAX_BYTES_PDF = 5 * 1024 * 1024
-TIMEOUT_PDF_SEGUNDOS = 10.0
+TIMEOUT_PDF_SEGUNDOS = 15.0
+MAX_SALIDA_PDF = 4 * MAX_TEXTO_PDF        # bytes que se aceptan del proceso lector
 LECTURAS_PDF_A_LA_VEZ = 2
 _RAIZ_PAQUETE = Path(__file__).resolve().parents[2]      # carpeta que contiene el paquete cadabra
+_COMANDO_LECTOR = [sys.executable, "-m", "cadabra.conversations.leer_pdf"]
 _cupos: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore]" = weakref.WeakKeyDictionary()
 
 AVISO_OTROS = ("Por ahora puedo leer texto, notas de voz, fotos y PDF 🙌. Ese tipo de mensaje no lo puedo procesar; "
@@ -93,23 +96,51 @@ def _cupo() -> asyncio.Semaphore:
 
 
 async def _leer_en_proceso_aparte(contenido: bytes) -> str:
-    """Corre leer_pdf en otro proceso: si pasa del plazo (o el turno se cancela) se mata. Sin variables CADABRA_* ni
-    OPENAI* en su entorno: el lector de un archivo desconocido no necesita ningún secreto."""
+    """Corre leer_pdf en otro proceso y junta el texto a medida que llega, página por página.
+
+    Si pasa del plazo (o el turno se cancela) el proceso se mata; si ya había entregado texto, se usa ese texto parcial
+    (una página puede tardar segundos); si no había entregado nada, es TimeoutError. Sin variables CADABRA_* ni OPENAI*
+    en su entorno: el lector de un archivo desconocido no necesita ningún secreto."""
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("CADABRA_", "OPENAI"))}
     env["PYTHONPATH"] = os.pathsep.join(p for p in (str(_RAIZ_PAQUETE), env.get("PYTHONPATH", "")) if p)
     proceso = await asyncio.create_subprocess_exec(
-        sys.executable, "-m", "cadabra.conversations.leer_pdf",
+        *_COMANDO_LECTOR,
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, env=env)
+    partes: list[bytes] = []
+
+    async def conversar() -> None:
+        assert proceso.stdin is not None and proceso.stdout is not None
+        with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+            proceso.stdin.write(contenido)
+            await proceso.stdin.drain()
+            proceso.stdin.close()
+        leidos = 0
+        while leidos < MAX_SALIDA_PDF:
+            trozo = await proceso.stdout.read(65536)
+            if not trozo:
+                await proceso.wait()      # terminó solo
+                return
+            partes.append(trozo)
+            leidos += len(trozo)
+
+    vencio = False
     try:
-        salida, _ = await asyncio.wait_for(proceso.communicate(contenido), TIMEOUT_PDF_SEGUNDOS)
-    except BaseException:   # TimeoutError o turno cancelado: el proceso no debe quedar corriendo
-        with contextlib.suppress(ProcessLookupError):
-            proceso.kill()
+        await asyncio.wait_for(conversar(), TIMEOUT_PDF_SEGUNDOS)
+    except TimeoutError:
+        vencio = True
+    finally:   # sigue corriendo si vencio el plazo, se llenó el tope o se canceló el turno: no debe quedar vivo
+        if proceso.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                proceso.kill()
         await proceso.wait()
-        raise
+    texto = b"".join(partes).decode("utf-8", "replace")
+    if texto.strip():
+        return texto
+    if vencio:
+        raise TimeoutError
     if proceso.returncode != 0:
         raise RuntimeError(f"no se pudo leer el PDF (código {proceso.returncode})")
-    return salida.decode("utf-8", "replace")
+    return texto
 
 
 async def _contenido_pdf(archivo: Archivo, filename: str) -> str:
