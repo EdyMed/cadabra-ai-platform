@@ -10,19 +10,32 @@ La instrucción de lectura de fotos ya NO es la de n8n: ver INSTRUCCION_IMAGEN.
 Diferencia con n8n: si algo falla (Meta, OpenAI, PDF dañado) el turno sigue con el texto de respaldo en vez
 de cortarse sin responder.
 """
+import asyncio
 import base64
-import io
+import contextlib
 import logging
+import os
+import sys
+import weakref
 from dataclasses import dataclass
+from pathlib import Path
 
 from openai import AsyncOpenAI
-from pypdf import PdfReader
 
 from cadabra.messaging.media import Archivo
 
 log = logging.getLogger(__name__)
 
 TIPOS = {"audio", "image", "document"}
+
+# Un PDF de un cliente es una entrada hostil posible (auditoría P-15). Medido: 5.000 páginas en blanco (613 KB) bloqueaban
+# el worker 4,2 s y el tope de descarga (25 MB) permitía minutos. Ahora se lee en un proceso aparte (conversations/
+# leer_pdf.py) con tamaño máximo, plazo (se mata al vencer), pocas lecturas a la vez y sin las claves del servicio.
+MAX_BYTES_PDF = 5 * 1024 * 1024
+TIMEOUT_PDF_SEGUNDOS = 10.0
+LECTURAS_PDF_A_LA_VEZ = 2
+_RAIZ_PAQUETE = Path(__file__).resolve().parents[2]      # carpeta que contiene el paquete cadabra
+_cupos: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore]" = weakref.WeakKeyDictionary()
 
 AVISO_OTROS = ("Por ahora puedo leer texto, notas de voz, fotos y PDF 🙌. Ese tipo de mensaje no lo puedo procesar; "
                "cuéntame por texto o mándame una foto y te ayudo.")
@@ -71,9 +84,47 @@ def texto_documento(contenido: str, filename: str, caption: str) -> str:
 
 # ── Lectores ─────────────────────────────────────────────────────────────────────────────────────────────────
 
-def extraer_pdf(contenido: bytes) -> str:
-    lector = PdfReader(io.BytesIO(contenido))
-    return "\n".join((pagina.extract_text() or "") for pagina in lector.pages)
+def _cupo() -> asyncio.Semaphore:
+    """Un semáforo por bucle de eventos: como mucho LECTURAS_PDF_A_LA_VEZ procesos de lectura al mismo tiempo."""
+    bucle = asyncio.get_running_loop()
+    if bucle not in _cupos:
+        _cupos[bucle] = asyncio.Semaphore(LECTURAS_PDF_A_LA_VEZ)
+    return _cupos[bucle]
+
+
+async def _leer_en_proceso_aparte(contenido: bytes) -> str:
+    """Corre leer_pdf en otro proceso: si pasa del plazo (o el turno se cancela) se mata. Sin variables CADABRA_* ni
+    OPENAI* en su entorno: el lector de un archivo desconocido no necesita ningún secreto."""
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("CADABRA_", "OPENAI"))}
+    env["PYTHONPATH"] = os.pathsep.join(p for p in (str(_RAIZ_PAQUETE), env.get("PYTHONPATH", "")) if p)
+    proceso = await asyncio.create_subprocess_exec(
+        sys.executable, "-m", "cadabra.conversations.leer_pdf",
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, env=env)
+    try:
+        salida, _ = await asyncio.wait_for(proceso.communicate(contenido), TIMEOUT_PDF_SEGUNDOS)
+    except BaseException:   # TimeoutError o turno cancelado: el proceso no debe quedar corriendo
+        with contextlib.suppress(ProcessLookupError):
+            proceso.kill()
+        await proceso.wait()
+        raise
+    if proceso.returncode != 0:
+        raise RuntimeError(f"no se pudo leer el PDF (código {proceso.returncode})")
+    return salida.decode("utf-8", "replace")
+
+
+async def _contenido_pdf(archivo: Archivo, filename: str) -> str:
+    """Texto del PDF; vacío si no es PDF, si pesa demasiado o si tarda más del plazo."""
+    if not _es_pdf(archivo, filename):
+        return ""
+    if len(archivo.contenido) > MAX_BYTES_PDF:
+        log.warning("PDF demasiado grande: no se lee", extra={"datos": {"bytes": len(archivo.contenido)}})
+        return ""
+    async with _cupo():
+        try:
+            return await _leer_en_proceso_aparte(archivo.contenido)
+        except TimeoutError:
+            log.warning("PDF tardó demasiado en leerse: se descarta", extra={"datos": {"bytes": len(archivo.contenido)}})
+            return ""
 
 
 def _es_pdf(archivo: Archivo, filename: str) -> bool:
@@ -113,7 +164,7 @@ async def a_texto(medio: Medio, archivo: Archivo | None, cliente: AsyncOpenAI,
         if archivo is not None and medio.tipo == "image":
             return texto_imagen(await leer_imagen(archivo, medio.caption, cliente, modelo_vision), medio.caption)
         if archivo is not None and medio.tipo == "document":
-            contenido = extraer_pdf(archivo.contenido) if _es_pdf(archivo, medio.filename) else ""
+            contenido = await _contenido_pdf(archivo, medio.filename)
             return texto_documento(contenido, medio.filename, medio.caption)
     except Exception:  # un archivo ilegible no debe dejar al cliente sin respuesta
         log.exception("no se pudo leer el archivo del cliente", extra={"datos": {"tipo": medio.tipo}})
